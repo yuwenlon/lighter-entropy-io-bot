@@ -1,5 +1,6 @@
 import json, os, time
 from bot import (BasisJumpDetector, Book, Bot, HaltManager, Journal,
+                 SpikeBreaker,
                  LighterClient, Series,
                  build_recovered_pairs, close_maker_price,
                  close_maker_reprice_due, dust_tolerance, entry_decision,
@@ -13,11 +14,20 @@ from bot import (BasisJumpDetector, Book, Bot, HaltManager, Journal,
                  pair_fills_complete, reduce_only_supported, trim_cap_qty,
                  reduce_only_for_net, book_exch_age_ms,
                  pair_pnl, pairs_slots, ladder_thresholds, ladder_tier_count,
+                 dump_basis_series, load_basis_series,
                  total_exposure_usd, ratio_scale,
                  realized_entry_locked_bps, round_qty, round_to_tick,
                  startup_balance_halt,
-                 scaled_int, scaled_qty_int, stale_halt_due, trade_enabled,
-                 PartialHedge)
+                 scaled_int, scaled_qty_int, stale_halt_due, majority_stale, trade_enabled,
+                 PartialHedge, target_entry_usd, target_exit_usd, target_order_usd,
+                 concentration_ok,
+                 target_exit_remain_qty, pair_peak_qty,
+                 exit_ladder_params, target_position_cfg,
+                 target_rebalance_usd, net_exposure_usd, target_reduce_net_gate_ok,
+                 target_net_exit_usd, opposite_deviation_net_clear,
+                 first_entry_gate_decision,
+                 offset_history_from_journal,
+                 round_stats_from_journal)
 from datetime import datetime, timezone, timedelta
 
 CFG = json.load(open(os.path.join(os.path.dirname(__file__), "config.json")))
@@ -346,6 +356,28 @@ def test_realized_pnl_correction(tmp_path=None):
     total, today_pnl = j.realized_pnl()
     assert abs(total - (-0.150755)) < 1e-9, total
     assert abs(today_pnl - total) < 1e-9
+
+
+def test_realized_pnl_loss_limit_reset():
+    # Epoch reset: counting restarts at the marker, earlier rows kept.
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(), "journal.jsonl")
+    j = Journal(path)
+    today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    rows = [
+        {"ts": f"{today}T01:00:00+08:00", "event": "pair_closed",
+         "symbol": "NVDA", "net_pnl_usd": -8.20},
+        {"ts": f"{today}T02:08:00+08:00", "event": "loss_limit_reset",
+         "prior_today_usd": -8.20, "prior_total_usd": -13.60},
+        {"ts": f"{today}T02:10:00+08:00", "event": "ladder_reduce",
+         "symbol": "SNDK", "net_pnl_usd": 0.05},
+    ]
+    with open(path, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    total, today_pnl = j.realized_pnl()
+    assert abs(total - 0.05) < 1e-9, total
+    assert abs(today_pnl - 0.05) < 1e-9, today_pnl
 
 
 def test_market_halt_cooldown_recovery():
@@ -721,8 +753,8 @@ def test_v21_one_min_mean_stricter():
 def test_v21_config_risk_limits_unchanged():
     # v2.1 improvement must not enlarge size or loosen protection gates
     assert CFG["notional_usd"] == 300.0  # v6.1 ladder $300/tier
-    assert CFG["daily_loss_halt_usd"] == 5.0
-    assert CFG["cumulative_loss_halt_usd"] == 10.0
+    assert CFG["daily_loss_halt_usd"] == 1.5  # 2026-12-24 user
+    assert CFG["cumulative_loss_halt_usd"] == 1.5
     assert CFG["stop_loss_usd_per_pair"] is None  # v3.0 user disabled
     assert CFG["basis_widen_stop_bps"] is None  # v3.0 user disabled
     assert CFG["bad_entry_exit_bps"] == -2.0  # retained
@@ -731,7 +763,7 @@ def test_v21_config_risk_limits_unchanged():
     assert CFG["max_hold_s"] is None  # v3.1 user disabled 4h timeout
     assert CFG["exit_target_net_bps"] == 6.0  # global fallback
     assert CFG["symbols"]["NVDA"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit net>=1bp
-    assert CFG["symbols"]["MU"]["exit_target_net_bps"] == 6.0
+    assert "MU" not in CFG["symbols"]  # v6.25 MU removed entirely
     assert CFG["symbols"]["SNDK"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit
     assert CFG["close_maker_max_s"] == 20  # v2.9 exit reprice
     assert CFG["maker_entry_floor_bps"] >= 3.0
@@ -741,13 +773,15 @@ def test_v21_config_risk_limits_unchanged():
 def test_v22_symbols_only_high_volume():
     # v2.2: only NVDA/MU/SNDK trade (io day volume 38.7/19.3/12.7M);
     # AMD/GOOGL/META/AAPL (<=0.8M) stopped, sampling only.
-    assert set(CFG["symbols"]) == {"NVDA", "MU", "SNDK", "ANTH"}
+    assert set(CFG["symbols"]) == {"NVDA", "SNDK"}  # v6.39 ANTH removed
     # v4.4: NVDA+MU+SNDK all trade (dual taker)
     assert trade_enabled(CFG, "NVDA")
-    assert not trade_enabled(CFG, "MU")  # v6.0 MU reduce-only
+    assert not trade_enabled(CFG, "MU")  # v6.25 MU removed, not subscribed/sampled
     assert trade_enabled(CFG, "SNDK")
     assert all(not v["io_isolated"] for v in CFG["symbols"].values())
-    assert CFG["expected_meta"]["MU"]["lighter_market_id"] == 164
+    assert "MU" not in CFG["expected_meta"]
+    assert all(w.get("symbol") != "MU" for w in CFG["dividend_windows"])
+    assert "MU" not in CFG["ladder"]["thresholds_bps"]
     assert CFG["expected_meta"]["SNDK"]["lighter_market_id"] == 11649
 
 
@@ -767,40 +801,39 @@ def test_v22_market_open_close_window():
     et = ZoneInfo("America/New_York")
     def at(y, mo, d, h, mi, sec=0):
         return datetime(y, mo, d, h, mi, sec, tzinfo=et)
-    # winter weekday (Fri 2026-12-18): open window 09:20-09:40 ET
-    assert market_no_open_reason(at(2026, 12, 18, 9, 19, 59), CFG) is None
-    assert market_no_open_reason(at(2026, 12, 18, 9, 20, 0), CFG)
+    # winter weekday (Fri 2026-12-18): v6.7 user blackout +/-3min
+    assert market_no_open_reason(at(2026, 12, 18, 9, 26, 59), CFG) is None
+    assert market_no_open_reason(at(2026, 12, 18, 9, 27, 0), CFG)
     assert market_no_open_reason(at(2026, 12, 18, 9, 30, 0), CFG)
-    assert market_no_open_reason(at(2026, 12, 18, 9, 39, 59), CFG)
-    # v4.0 2026-12-21 user: open window back to +/-10min
-    assert market_no_open_reason(at(2026, 12, 18, 9, 40, 0), CFG) is None
+    assert market_no_open_reason(at(2026, 12, 18, 9, 32, 59), CFG)
+    assert market_no_open_reason(at(2026, 12, 18, 9, 33, 0), CFG) is None
     assert market_no_open_reason(at(2026, 12, 18, 9, 49, 59), CFG) is None
-    # close window: last 10min before 16:00 ET
-    assert market_no_open_reason(at(2026, 12, 18, 15, 49, 59), CFG) is None
-    assert market_no_open_reason(at(2026, 12, 18, 15, 50, 0), CFG)
+    # close window +/-3min around 16:00 ET
+    assert market_no_open_reason(at(2026, 12, 18, 15, 56, 59), CFG) is None
+    assert market_no_open_reason(at(2026, 12, 18, 15, 57, 0), CFG)
     assert market_no_open_reason(at(2026, 12, 18, 15, 59, 59), CFG)
     assert market_no_open_reason(at(2026, 12, 18, 16, 0, 0), CFG)
-    assert market_no_open_reason(at(2026, 12, 18, 16, 9, 59), CFG)
-    assert market_no_open_reason(at(2026, 12, 18, 16, 10, 0), CFG) is None
+    assert market_no_open_reason(at(2026, 12, 18, 16, 2, 59), CFG)
+    assert market_no_open_reason(at(2026, 12, 18, 16, 3, 0), CFG) is None
     # weekend: no window
     assert market_no_open_reason(at(2026, 12, 19, 9, 30), CFG) is None
     # DST: summer 09:25 EDT = 13:25 UTC blocked; winter 09:25 EST =
     # 14:25 UTC blocked (same ET wall time, different UTC offset)
     assert market_no_open_reason(
-        datetime(2026, 7, 1, 13, 25, tzinfo=timezone.utc), CFG)
+        datetime(2026, 7, 1, 13, 28, tzinfo=timezone.utc), CFG)
     assert market_no_open_reason(
-        datetime(2026, 12, 18, 14, 25, tzinfo=timezone.utc), CFG)
+        datetime(2026, 12, 18, 14, 28, tzinfo=timezone.utc), CFG)
     assert market_no_open_reason(
         datetime(2026, 7, 1, 14, 25, tzinfo=timezone.utc), CFG) is None
 
 
 def test_v22_pause_and_basis_range_gate():
     assert CFG["market_halt_cooldown_s"] == 180  # v3.8 user: 5min -> 3min
-    assert CFG.get("pause_new_opens") is False  # resumed 22:54 user-approved
-    assert CFG["market_open_no_open_before_min"] == 10
-    assert CFG["market_open_no_open_after_min"] == 10
-    assert CFG["market_close_no_open_before_min"] == 10
-    assert CFG["market_close_no_open_after_min"] == 10
+    assert CFG.get("pause_new_opens") is False  # v6.37 no-EMA net gate, started
+    assert CFG["market_open_no_open_before_min"] == 3
+    assert CFG["market_open_no_open_after_min"] == 3
+    assert CFG["market_close_no_open_before_min"] == 3
+    assert CFG["market_close_no_open_after_min"] == 3
     io, lt = book(99.95, 100.05), book(100.0, 100.02)
     sp = locked_spreads(io, lt, 100)
     now = time.time()
@@ -809,12 +842,15 @@ def test_v22_pause_and_basis_range_gate():
     # inject a 20bp basis swing inside last 5 minutes
     for i in range(40):
         basis.add(now - 200 + i, sp["basis_bps"] - 5 + (10 if i % 2 else -10))
-    # v4.2 2026-12-21 user: amplitude/jump/collective protection OFF
+    # v6.26 2026-12-24 user: single-symbol amplitude/jump protection OFF
+    # (io-first rejection is the filter); stale majority etc. retained
     assert CFG["basis_range_5m_max_bps"] is None
     assert CFG["basis_jump_halt_bps"] is None
+    assert CFG["market_halt_cooldown_s"] == 180
+    # protection OFF in CFG: 20bp swing does not block entry
     d, reason = entry_decision("NVDA", cfg_sym, sp, basis, rt, now, CFG)
     assert not (d is None and "basis_range_5m" in str(reason))
-    # gate logic itself still works if re-enabled
+    # mechanism still works if re-enabled: 20bp swing blocks at 12bp cap
     cfg_on = dict(CFG, basis_range_5m_max_bps=12.0)
     d, reason = entry_decision("NVDA", cfg_sym, sp, basis, rt, now, cfg_on)
     assert d is None and "basis_range_5m" in reason
@@ -832,21 +868,19 @@ def test_v24_4bp_tier_no_hard_limits():
     assert "post_close_cooldown_s" not in CFG
     assert "max_opens_per_hour" not in CFG
     assert CFG["symbols"]["NVDA"]["entry_locked_min_bps"] == 3.0  # v6.1  # v3.2 4/4
-    assert CFG["symbols"]["NVDA"]["basis_deviation_min_bps"] == 3.0  # v6.1
-    # v4.4: MU+SNDK same 4/4 as NVDA
-    assert CFG["symbols"]["MU"]["entry_locked_min_bps"] == 4.0
-    assert CFG["symbols"]["MU"]["basis_deviation_min_bps"] == 4.0
+    assert CFG["symbols"]["NVDA"]["basis_deviation_min_bps"] == 4.0  # v6.37 raw NVDA4-7
+    assert "MU" not in CFG["symbols"]  # v6.25 removed
     assert CFG["symbols"]["SNDK"]["entry_locked_min_bps"] == 3.0  # v6.1
-    assert CFG["symbols"]["SNDK"]["basis_deviation_min_bps"] == 3.0  # v6.1
+    assert CFG["symbols"]["SNDK"]["basis_deviation_min_bps"] == 5.0  # v6.37 raw SNDK5-8
     assert CFG["symbols"]["NVDA"]["ttl_s"] == 20
     assert CFG["maker_entry_floor_bps"] == 3.0
     assert CFG["one_min_confirm_ratio"] == 0.0
     assert CFG["exit_target_net_bps"] == 6.0  # global fallback
     assert CFG["symbols"]["NVDA"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit net>=1bp
-    assert CFG["symbols"]["MU"]["exit_target_net_bps"] == 6.0
+    assert "MU" not in CFG["symbols"]  # v6.25 MU removed entirely
     assert CFG["symbols"]["SNDK"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit
     assert CFG["close_maker_max_s"] == 20  # v2.9 exit reprice
-    assert CFG.get("pause_new_opens") is False  # resumed 22:54 user-approved
+    assert CFG.get("pause_new_opens") is False  # v6.37 no-EMA net gate, started
 
 
 def test_io_close_fill_oid_mismatch_not_dropped():
@@ -915,7 +949,7 @@ def test_v29_close_maker_reprice_nvda_only():
     # v4.4 SNDK enabled in live CFG, guard tested via disabled copy
     info = {"io_px": 800.0, "entry": 7.0, "roundtrip": 7.0,
             "basis_bps": 5.0}
-    assert not trade_enabled(CFG, "MU")  # v6.0 MU reduce-only
+    assert not trade_enabled(CFG, "MU")  # v6.25 MU removed, not subscribed/sampled
     assert trade_enabled(CFG, "SNDK")
     import copy as _copy
     bot.cfg = _copy.deepcopy(CFG)
@@ -958,7 +992,8 @@ def test_v31_no_hold_timeout_cap2_same_symbol():
     assert can_open_symbol(CFG, {"a": mk("a", "position")}, "NVDA")
     assert can_open_symbol(
         CFG, {k: mk(k, "position") for k in "abc"}, "NVDA")
-    assert not can_open_symbol(
+    # v6.6 target formula: no per-symbol tier cap, only $1500 total
+    assert can_open_symbol(
         CFG, {k: mk(k, "position") for k in "abcd"}, "NVDA")
     # no stacking on a resting maker or an in-flight close
     assert not can_open_symbol(CFG, {"a": mk("a", "maker")}, "NVDA")
@@ -966,7 +1001,7 @@ def test_v31_no_hold_timeout_cap2_same_symbol():
     assert pairs_slots({"a": mk("a", "position", slots=2)}) == 2
     assert can_open_symbol(
         CFG, {"a": mk("a", "position", slots=2)}, "NVDA")
-    assert not can_open_symbol(
+    assert can_open_symbol(
         CFG, {"a": mk("a", "position", slots=4)}, "NVDA")
     # held >4h no longer force-closes (widen/stop already disabled)
     bot, pair, _, _ = _fake_bot(0.736)
@@ -1097,7 +1132,7 @@ def test_v33_lighter_rest_fallback_and_timeout_no_resend():
     assert CFG["symbols"]["NVDA"]["entry_locked_min_bps"] == 3.0  # v6.1
     assert CFG["exit_target_net_bps"] == 6.0  # global fallback
     assert CFG["symbols"]["NVDA"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit net>=1bp
-    assert CFG["symbols"]["MU"]["exit_target_net_bps"] == 6.0
+    assert "MU" not in CFG["symbols"]  # v6.25 MU removed entirely
     assert CFG["symbols"]["SNDK"]["exit_target_net_bps"] == 1.0  # v6.1 flexible exit
     assert CFG["max_pairs"] == 5  # v6.1 $1500/$300=5 tiers
 
@@ -1121,14 +1156,20 @@ def test_v34_plan_crossable_marginal_gate():
     assert ex is not None and ex < 0
     assert CFG["dual_taker_enabled"] is True
     assert CFG["dual_taker_open_slippage_bps"] == 1.5
-    assert CFG["dual_taker_close_slippage_bps"] == 6.0  # v4.9 close slippage 6bp
+    assert CFG["dual_taker_close_slippage_bps"] == 3.0  # v6.10 close slippage 3bp
     assert "dual_taker_slippage_bps" not in CFG
-    assert CFG["dual_taker_min_marginal_edge_bps"] == 0.9
+    assert CFG["dual_taker_min_marginal_edge_bps"] == 2.5  # v6.9
+    assert CFG["dual_taker_parallel"] is False  # v6.18 io先行
+    assert "io_market_slippage_bps" not in CFG  # v6.18 删市价宽界
+    assert CFG["dual_taker_parallel_fix_max"] == 5
 
 
-def _dual_fake_bot(io_fill, lt_fill):
+def _dual_fake_bot(io_fill, lt_fill, parallel=False):
     import asyncio as _a
-    bot = Bot(CFG)
+    import copy as _copy
+    cfg = _copy.deepcopy(CFG)
+    cfg["dual_taker_parallel"] = parallel
+    bot = Bot(cfg)
     events = []
     bot.journal = type("J", (), {
         "write": lambda self, ev, **kw: events.append((ev, kw)),
@@ -1338,6 +1379,208 @@ def test_v41_ws_hedge_close_incremental_dedup():
     assert abs(fills[0]["lt_filled"] - 0.736) < 1e-9
 
 
+
+def _parallel_open_pair(bot, pid="NVDA-par-1"):
+    p = {"id": pid, "slots": 1, "symbol": "NVDA",
+         "direction": "buy_io", "qty": 0.736, "state": "opening",
+         "entry_locked_bps": 4.0, "io_fills": [], "lt_fills": [],
+         "io_fee": 0.0, "lt_fee": 0.0, "io_filled_qty": 0.0,
+         "close_filled_qty": 0.0, "hedged_qty": 0.0,
+         "partial": PartialHedge(10), "maker_ts": time.time(),
+         "first_fill_ts": None, "awaiting_io_fill": True}
+    bot.pairs[p["id"]] = p
+    plan = {"qty": 0.736, "io_vwap": 135.82, "lt_vwap": 135.88,
+            "avg_edge_bps": 4.4, "worst_edge_bps": 4.4,
+            "io_limit_px": 135.84, "lt_limit_px": 135.86}
+    return p, plan
+
+
+def test_v613_parallel_open_io_partial_trims_lt_excess():
+    import asyncio
+    # Both legs sent full qty at once; io partial 0.5 vs LT full
+    # 0.736 -> immediate fix buys back 0.236 LT, balanced position.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0.5, lt_fill=10, parallel=True)
+    p, plan = _parallel_open_pair(bot)
+    ok = asyncio.run(bot._dual_open(p, plan, {"entry": 4.0}, "0xabc"))
+    assert ok and p["state"] == "position"
+    assert [round(c[1], 3) for c in calls["lt"]] == [0.736, 0.236]
+    assert calls["lt"][1][0] is False  # buy back LT excess
+    io_net = sum(q for q, _ in p["io_fills"])
+    lt_net = sum(q for q, _ in p["lt_fills"])
+    assert abs(io_net + lt_net) <= 0.001, (io_net, lt_net)
+    fix = [kw for ev, kw in events if ev == "dual_parallel_fix"]
+    assert len(fix) == 1 and fix[0]["kind"] == "open"
+    fills = [kw for ev, kw in events if ev == "dual_open_fills"]
+    assert fills[0]["parallel"] is True and fills[0]["lt_sent"] is True
+
+
+def test_v613_parallel_open_io_no_fill_unwinds_lt():
+    import asyncio
+    # io misses, LT fills -> unwind LT flat, pair discarded,
+    # realized unwind PnL journaled.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0, lt_fill=10, parallel=True)
+    p, plan = _parallel_open_pair(bot, "NVDA-par-2")
+    ok = asyncio.run(bot._dual_open(p, plan, {"entry": 4.0}, "0xabc"))
+    assert ok is False and p["id"] not in bot.pairs
+    assert [round(c[1], 3) for c in calls["lt"]] == [0.736, 0.736]
+    assert any(ev == "dual_open_parallel_unwind" for ev, _ in events)
+    assert abs(sum(q for q, _ in p["lt_fills"])) <= 0.001
+
+
+def test_v613_parallel_open_lt_no_fill_fix_max5_halt():
+    import asyncio
+    # LT never fills: 1 parallel send + exactly 5 fix attempts,
+    # then exhausted + HALT (naked io, never blind-loop).
+    bot, events, calls = _dual_fake_bot(
+        io_fill=10, lt_fill=0, parallel=True)
+    p, plan = _parallel_open_pair(bot, "NVDA-par-3")
+    asyncio.run(bot._dual_open(p, plan, {"entry": 4.0}, "0xabc"))
+    assert len(calls["lt"]) == 6, calls["lt"]
+    fix = [kw for ev, kw in events if ev == "dual_parallel_fix"]
+    assert len(fix) == 5
+    # fix slip widens per attempt (2026-12-23 naked SNDK lesson)
+    assert [kw["slip_bps"] for kw in fix] == [1.5, 3.0, 5.0, 10.0, 20.0]
+    assert any(ev == "dual_parallel_fix_exhausted" for ev, _ in events)
+    assert bot.halts.halted
+
+
+def _parallel_close_pair(bot, pid="NVDA-par-c1"):
+    p = {"id": pid, "slots": 1, "symbol": "NVDA",
+         "direction": "buy_io", "qty": 0.736, "state": "position",
+         "entry_locked_bps": 4.0, "io_fills": [(0.736, 135.82)],
+         "lt_fills": [(-0.736, 135.88)], "io_fee": 0.0, "lt_fee": 0.0,
+         "io_filled_qty": 0.736, "close_filled_qty": 0.0,
+         "hedged_qty": 0.736, "partial": PartialHedge(10),
+         "maker_ts": time.time() - 60, "position_ts": time.time() - 60}
+    bot.pairs[p["id"]] = p
+    return p
+
+
+def test_v613_parallel_close_both_fill():
+    import asyncio
+    bot, events, calls = _dual_fake_bot(
+        io_fill=10, lt_fill=10, parallel=True)
+    p = _parallel_close_pair(bot)
+    asyncio.run(bot.start_close(p, "target", taker=False))
+    assert p["id"] not in bot.pairs
+    assert any(ev == "pair_closed" for ev, _ in events)
+    assert len(calls["io"]) == 1 and len(calls["lt"]) == 1
+    assert not [1 for ev, _ in events if ev == "dual_parallel_fix"]
+    fills = [kw for ev, kw in events if ev == "dual_close_fills"]
+    assert fills[0]["parallel"] is True and fills[0]["lt_sent"] is True
+
+
+def test_v613_parallel_close_io_no_fill_fix_io_max5():
+    import asyncio
+    # LT closes, io misses -> naked io fixed immediately, max 5
+    # io attempts (fresh book), LT never resent.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0, lt_fill=10, parallel=True)
+    p = _parallel_close_pair(bot, "NVDA-par-c2")
+    asyncio.run(bot.start_close(p, "target", taker=False))
+    assert len(calls["lt"]) == 1, calls
+    assert len(calls["io"]) == 6, calls  # 1 parallel + 5 fix
+    fix = [kw for ev, kw in events if ev == "dual_parallel_fix"]
+    assert len(fix) == 5 and all(kw["kind"] == "close_io" for kw in fix)
+    assert any(ev == "dual_parallel_fix_exhausted" for ev, _ in events)
+    assert p["id"] in bot.pairs  # naked io remains, retry/HALT path
+
+
+def test_v613_parallel_close_both_no_fill_aborts_hedged():
+    import asyncio
+    # Both miss: still hedged -> back to position + cooldown.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0, lt_fill=0, parallel=True)
+    p = _parallel_close_pair(bot, "NVDA-par-c3")
+    asyncio.run(bot.start_close(p, "target", taker=False))
+    assert len(calls["io"]) == 1 and len(calls["lt"]) == 1
+    assert p["id"] in bot.pairs and p["state"] == "position"
+    ab = [kw for ev, kw in events
+          if ev == "dual_close_aborted_io_no_fill"]
+    assert len(ab) == 1 and ab[0]["lt_sent"] is True
+    assert ab[0]["parallel"] is True
+
+
+def test_v614_lt_limit_fresh_prices_by_actual_side():
+    # 2026-12-24 SNDK naked leg: unwind SELL priced ask*(1+slip)
+    # because plan_dir followed entry direction. Limit must follow
+    # the actual LT side whatever plan_dir the caller passes:
+    # sell -> below LT bid, buy -> above LT ask.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=10, lt_fill=10, parallel=True)
+    lt_bid, lt_ask = 135.88, 135.90
+    for plan_dir in ("buy_io", "sell_io"):
+        sell_px = bot._lt_limit_fresh("NVDA", plan_dir, 0.5, 10.0, True)
+        buy_px = bot._lt_limit_fresh("NVDA", plan_dir, 0.5, 10.0, False)
+        assert sell_px < lt_bid, (plan_dir, sell_px)
+        assert buy_px > lt_ask, (plan_dir, buy_px)
+
+
+def test_v614_parallel_open_sell_io_unwind_sell_priced_below_bid():
+    import asyncio
+    # Incident replay: sell_io open, io misses, LT long fills ->
+    # fix SELL limit must sit below LT bid (was above ask, 5/5 miss).
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0, lt_fill=10, parallel=True)
+    p, plan = _parallel_open_pair(bot, "NVDA-par-fix1")
+    p["direction"] = "sell_io"
+    plan = dict(plan, io_limit_px=135.78, lt_limit_px=135.92)
+    ok = asyncio.run(bot._dual_open(p, plan, {"entry": 4.0}, "0xabc"))
+    assert ok is False and p["id"] not in bot.pairs
+    assert [round(c[1], 3) for c in calls["lt"]] == [0.736, 0.736]
+    assert calls["lt"][0][0] is False  # parallel leg buys LT
+    assert calls["lt"][1][0] is True   # fix sells LT back
+    assert calls["lt"][1][2] < 135.88, calls["lt"]  # below LT bid
+    assert abs(sum(q for q, _ in p["lt_fills"])) <= 0.001
+
+
+def test_v614_parallel_open_buy_io_unwind_buy_priced_above_ask():
+    import asyncio
+    # Mirror: buy_io open, io misses, LT short fills -> fix BUY
+    # limit must sit above LT ask (was below bid).
+    bot, events, calls = _dual_fake_bot(
+        io_fill=0, lt_fill=10, parallel=True)
+    p, plan = _parallel_open_pair(bot, "NVDA-par-fix2")
+    ok = asyncio.run(bot._dual_open(p, plan, {"entry": 4.0}, "0xabc"))
+    assert ok is False and p["id"] not in bot.pairs
+    assert calls["lt"][0][0] is True   # parallel leg sells LT
+    assert calls["lt"][1][0] is False  # fix buys LT back
+    assert calls["lt"][1][2] > 135.90, calls["lt"]  # above LT ask
+    assert abs(sum(q for q, _ in p["lt_fills"])) <= 0.001
+
+
+def test_v614_parallel_close_fix_sides_from_actual_nets():
+    import asyncio
+    # LT over-closed past flat (net flipped long): fix must SELL
+    # the excess below bid, not buy more (direction-based side).
+    bot, events, calls = _dual_fake_bot(
+        io_fill=10, lt_fill=10, parallel=True)
+    p = _parallel_close_pair(bot, "NVDA-par-fix3")
+    p["io_fills"] = [(0.736, 135.82), (-0.736, 135.82)]
+    p["lt_fills"] = [(-0.736, 135.88), (0.8, 135.88)]
+    asyncio.run(bot._parallel_fix_close(p, "target", False, 3.0, False))
+    assert len(calls["lt"]) == 1, calls
+    assert calls["lt"][0][0] is True, calls["lt"]  # sell excess
+    assert abs(calls["lt"][0][1] - 0.064) < 1e-9
+    assert calls["lt"][0][2] < 135.88, calls["lt"]
+    assert abs(sum(q for q, _ in p["lt_fills"])) <= 0.001
+    # io over-closed past flat (net flipped short): fix must BUY
+    # io back above ask, not sell more.
+    bot, events, calls = _dual_fake_bot(
+        io_fill=10, lt_fill=10, parallel=True)
+    p = _parallel_close_pair(bot, "NVDA-par-fix4")
+    p["state"] = "closing"
+    p["io_fills"] = [(0.736, 135.82), (-0.8, 135.82)]
+    p["lt_fills"] = [(-0.736, 135.88), (0.736, 135.88)]
+    asyncio.run(bot._parallel_fix_close(p, "target", False, 3.0, False))
+    assert len(calls["io"]) == 1, calls
+    assert calls["io"][0][0] is True, calls["io"]  # buy io back
+    assert abs(calls["io"][0][2] - 0.064) < 1e-9
+    assert calls["io"][0][1] > 135.82, calls["io"]  # above io ask
+    assert abs(sum(q for q, _ in p["io_fills"])) <= 0.001
+
 def test_v35_close_retry_only_unfilled_leg():
     import asyncio
     # Pure helper: LT leg already closed -> only io remainder sent.
@@ -1438,8 +1681,8 @@ def test_v36_close_incomplete_retry_in_1s():
     asyncio.run(bot.start_close(p, "close_retry", taker=True))
     assert calls["lt"] == [], calls          # filled LT leg not resent
     assert len(calls["io"]) == 2             # first + fresh topup
-    # topup limit from fresh bid 134.80 minus close slip 4bp (v4.3)
-    assert abs(calls["io"][1][1] - 134.80 * (1 - 6.0 / 1e4)) < 1e-9
+    # topup limit from fresh bid 134.80 minus sliding io bound 3bp (v6.18, net thin)
+    assert abs(calls["io"][1][1] - 134.80 * (1 - 3.0 / 1e4)) < 1e-9
     top = [kw for ev, kw in events if ev == "dual_close_io_topup"]
     assert len(top) == 1 and "io_resp" in top[0]
     inc = [kw for ev, kw in events if ev == "dual_close_incomplete"]
@@ -1652,10 +1895,12 @@ def test_io_explicit_no_fill():
 def test_v60_ladder_caps_and_thresholds():
     assert ladder_thresholds(CFG, "NVDA") == [3, 4, 5, 6]
     assert ladder_thresholds(CFG, "SNDK") == [3, 4, 5, 6]
-    assert ladder_thresholds(CFG, "ANTH") == [3, 4, 5, 6]
-    assert CFG["ladder"]["max_exposure_usd"] == 1500.0
-    assert CFG["symbols"]["ANTH"]["lighter_symbol"] == "ANT"
-    assert ratio_scale(CFG, "ANTH") == 17.615
+    assert ladder_thresholds(CFG, "ANTH") is None  # v6.39 ANTH removed
+    assert CFG["ladder"]["max_exposure_usd"] == 2000.0
+    assert CFG["target_formula"]["max_exposure_usd"] == 2000.0
+    assert CFG["leverage"] == 10
+    assert "ANTH" not in CFG["symbols"]
+    assert ratio_scale(CFG, "ANTH") == 1.0  # no ratio config after removal
     assert ratio_scale(CFG, "NVDA") == 1.0
     def mk(pid, sym="NVDA", direction="buy_io"):
         return {"id": pid, "slots": 1, "symbol": sym,
@@ -1666,27 +1911,24 @@ def test_v60_ladder_caps_and_thresholds():
     assert ladder_tier_count(pairs, "NVDA", "sell_io") == 0
     assert can_open_symbol(CFG, pairs, "NVDA")
     pairs["3"] = mk("3")
-    assert not can_open_symbol(CFG, pairs, "NVDA")  # 4 tiers full
-    anth = {str(i): mk(str(i), "ANTH") for i in range(3)}
-    assert can_open_symbol(CFG, anth, "ANTH")
-    anth["3"] = mk("3", "ANTH")
-    assert not can_open_symbol(CFG, anth, "ANTH")  # ANTH max 4 tiers, same set
-    assert CFG["symbols"]["ANTH"]["entry_locked_min_bps"] == 3.0
-    assert CFG["symbols"]["ANTH"]["basis_deviation_min_bps"] == 3.0
-    assert CFG["symbols"]["ANTH"]["exit_target_net_bps"] == 1.0
+    assert can_open_symbol(CFG, pairs, "NVDA")  # v6.6 no tier cap
+    sndk = {str(i): mk(str(i), "SNDK") for i in range(3)}
+    assert can_open_symbol(CFG, sndk, "SNDK")
+    sndk["3"] = mk("3", "SNDK")
+    assert can_open_symbol(CFG, sndk, "SNDK")  # v6.6 no tier cap
+    assert not trade_enabled(CFG, "ANTH")
     many = {}
     for i in range(5):
-        q = mk(str(i), ["NVDA", "SNDK", "ANTH", "MU", "NVDA"][i])
-        q["qty"] = 300.0 / 140.0
+        q = mk(str(i), ["NVDA", "SNDK", "NVDA", "SNDK", "NVDA"][i])
+        q["qty"] = 400.0 / 140.0
         many[str(i)] = q
-    assert abs(total_exposure_usd(many, CFG) - 1500.0) < 1e-6
-    assert not can_open_symbol(CFG, many, "SNDK")  # $1500 cap
+    assert abs(total_exposure_usd(many, CFG) - 2000.0) < 1e-6
+    assert not can_open_symbol(CFG, many, "SNDK")  # $2000 cap
     assert CFG["ladder"]["reduce_usd"] == 150.0
     assert CFG["ladder"]["reduce_min_net_bps"] == 1.0
     assert CFG["ladder"]["reduce_net_tiers_bps"] == [1.0, 2.0, 3.0]
     assert "reduce_step_bps" not in CFG["ladder"]
-    assert CFG["symbols"]["ANTH"]["exit_target_net_bps"] == 1.0
-    assert CFG["margin_precheck_usd"]["io_cross"] == 45
+    assert CFG["margin_precheck_usd"]["io_cross"] == 36
 
 
 def test_v60_ladder_reduce_journal_recovery():
@@ -1730,11 +1972,11 @@ def test_v62_net_reduce_only_age_gate_cooldown():
     assert reduce_only_for_net(-0.134, 0.13, 0.001) is True
     assert reduce_only_for_net(0.004, -0.131, 0.001) is False
     assert reduce_only_for_net(0.0, -0.1, 0.001) is False
-    # Exchange age (slippage bound stays fixed 6bp, no dynamic).
+    # Exchange age (slippage bound fixed 2bp since v6.5, no dynamic).
     b = book(135.80, 135.82)
     b.exch_ts = 1000.0
     assert abs(book_exch_age_ms(b, 1000.27) - 270) < 1
-    assert CFG["dual_taker_close_slippage_bps"] == 6.0
+    assert CFG["dual_taker_close_slippage_bps"] == 3.0
     assert "dynamic_close_slip_cap_bps" not in CFG
 
     def mkpair(pid, direction, qty, io_px=135.82, lt_px=135.88):
@@ -1779,11 +2021,13 @@ def test_v62_net_reduce_only_age_gate_cooldown():
     assert start["io_reduce_only"] is False
     assert start["lt_reduce_only"] is False
     assert abs(start["agg_io"] - 0.134) < 1e-9
-    assert start["close_slip_bps"] == 6.0
+    assert start["close_slip_bps"] == 3.0
 
-    # Age gate: exchange age 500ms -> no order sent, back to
+    # Age gate mechanism (v6.27 config off=null; explicitly on
+    # here): exchange age 500ms -> no order sent, back to
     # position, journaled skip.
     bot, events, calls = _dual_fake_bot(io_fill=10, lt_fill=10)
+    bot.cfg["close_age_gate_ms"] = 400.0
     p = mkpair("NVDA-age", "buy_io", 0.736)
     bot.pairs[p["id"]] = p
     bot.io_books["NVDA"].exch_ts = time.time() - 0.5
@@ -1808,6 +2052,921 @@ def test_v62_net_reduce_only_age_gate_cooldown():
     assert len(calls["io"]) == 1  # still cooling down, no retry
 
 
+
+def test_basis_series_persist_roundtrip():
+    # restart-resume: snapshot -> fresh Series keeps span/mean, so the
+    # 30min warmup gate passes immediately after a restart
+    import tempfile
+    now = time.time()
+    src = {"NVDA": Series(14400), "ANTH": Series(14400)}
+    for i in range(0, 7200, 10):
+        src["NVDA"].add(now - 7200 + i, 5.0 + (i % 7))
+        src["ANTH"].add(now - 7200 + i, -3.0)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "basis_series.json")
+        dump_basis_series(path, src, now, 14400)
+        dst = {"NVDA": Series(14400), "ANTH": Series(14400)}
+        counts = load_basis_series(path, dst, now + 30, 14400)
+        assert counts == {"NVDA": 720, "ANTH": 720}, counts
+        assert dst["NVDA"].span() >= 1800  # warmup gate satisfied
+        assert abs(dst["NVDA"].mean(now) - src["NVDA"].mean(now)) < 1e-6
+        assert abs(dst["ANTH"].mean(now) - (-3.0)) < 1e-9
+        # stale snapshot (newest point >30min old) is not trusted
+        dst2 = {"NVDA": Series(14400), "ANTH": Series(14400)}
+        assert load_basis_series(path, dst2, now + 3600, 14400) == {}
+        assert dst2["NVDA"].count() == 0
+        # corrupt / missing file -> {} (warmup fallback, no crash)
+        with open(path, "w") as f:
+            f.write("{not json")
+        assert load_basis_series(path, dst2, now, 14400) == {}
+        assert load_basis_series(path + ".nope", dst2, now, 14400) == {}
+        # points outside the 4h window are dropped on load
+        old = {"NVDA": Series(14400)}
+        old["NVDA"].add(now - 20000, 99.0)
+        old["NVDA"].add(now - 60, 1.0)
+        dump_basis_series(path, old, now, 14400)
+        dst3 = {"NVDA": Series(14400)}
+        assert load_basis_series(path, dst3, now, 14400) == {"NVDA": 1}
+        assert dst3["NVDA"].mean(now) == 1.0
+
+def test_tg_pair_closed_reports_whole_pair_pnl():
+    # 2026-12-23 ANTH incident: ladder_reduce booked +$1.212559
+    # (never pushed), close step -$1.169791 pushed alone as a loss;
+    # whole pair really made +$0.042768. TG must report the whole.
+    import asyncio, tempfile
+    import tg_push_io as tg
+    pid = "ANTH-1797962696-18"
+    reduce_row = {"event": "ladder_reduce", "symbol": "ANTH",
+                  "pair_id": pid, "net_pnl_usd": 1.212559}
+    close_row = {"event": "pair_closed", "symbol": "ANTH",
+                 "pair_id": pid, "net_pnl_usd": -1.169791,
+                 "io_fee_usd": 0.051827, "reason": "net_tier_top_clear",
+                 "ts": "2026-12-23T02:10:50+08:00"}
+    # old journal row (no whole field): tracked reduces fill the gap
+    tr = tg.Tracker(); tr.feed(reduce_row); tr.feed(close_row)
+    msg = tg.event_msg(close_row, tr)
+    assert "整对净盈亏 $+0.0428" in msg and "🟢" in msg, msg
+    assert "本次平仓 $-1.1698 + 此前减仓 $+1.2126" in msg, msg
+    assert pid not in tr.reduce_pnl  # consumed, never leaks forward
+    # new journal row (whole field): tracked sum must not double-count
+    tr = tg.Tracker(); tr.feed(reduce_row); tr.feed(close_row)
+    msg = tg.event_msg(dict(close_row, ladder_booked_pnl_usd=1.212559,
+                            whole_pair_net_pnl_usd=0.042768), tr)
+    assert "整对净盈亏 $+0.0428" in msg, msg
+    # watcher restart: seed from history, closed pairs dropped
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "journal.jsonl")
+        with open(path, "w") as f:
+            for r in (reduce_row,
+                      {"event": "ladder_reduce", "symbol": "SNDK",
+                       "pair_id": "S1", "net_pnl_usd": 0.02},
+                      {"event": "pair_closed", "symbol": "SNDK",
+                       "pair_id": "S1", "net_pnl_usd": -0.01}):
+                f.write(json.dumps(r) + "\n")
+        tr = tg.seed_reduce_pnl(tg.Tracker(), path)
+        assert abs(tr.reduce_pnl[pid] - 1.212559) < 1e-9
+        assert "S1" not in tr.reduce_pnl
+    # no prior reduce: whole == close step, no breakdown line
+    tr = tg.Tracker()
+    msg = tg.event_msg(dict(close_row, pair_id="X1",
+                            net_pnl_usd=-0.05), tr)
+    assert "整对净盈亏 $-0.0500" in msg and "🔴" in msg, msg
+    assert "此前减仓" not in msg, msg
+    # bot finish_pair writes whole + ladder fields, net stays the
+    # close-step increment (realized_pnl sums both row types)
+    bot = Bot(CFG)
+    rows = []
+    class FakeJournal:
+        def write(self, event, **kw):
+            rows.append((event, kw))
+        def realized_pnl(self):
+            return 0.0, 0.0
+    bot.journal = FakeJournal()
+    io_fills = [(0.125, 2407.6), (-0.063, 2396.0), (-0.062, 2386.6)]
+    lt_fills = [(-0.1250014192449617, 2407.44205),
+                (0.06249787113255748, 2395.64),
+                (0.06249787113255748, 2385.4233)]
+    p = {"id": pid, "symbol": "ANTH", "direction": "buy_io",
+         "state": "closing", "partial": PartialHedge(10),
+         "io_fills": io_fills, "lt_fills": lt_fills,
+         "io_fee": 0.051827, "lt_fee": 0.0,
+         "ladder_booked_pnl": 1.212559}
+    bot.pairs[pid] = p
+    assert asyncio.run(bot.finish_pair(p, "net_tier_top_clear"))
+    ev, kw = rows[-2]
+    assert ev == "pair_closed" and rows[-1][0] == "round_closed"
+    whole = pair_pnl(io_fills, lt_fills, 0.051827, 0.0)
+    assert abs(kw["whole_pair_net_pnl_usd"] - whole) < 1e-6, kw
+    assert abs(kw["ladder_booked_pnl_usd"] - 1.212559) < 1e-9, kw
+    assert abs(kw["net_pnl_usd"] + kw["ladder_booked_pnl_usd"]
+               - kw["whole_pair_net_pnl_usd"]) < 2e-6, kw
+    assert abs(kw["whole_pair_net_pnl_usd"] - 0.0428) < 5e-4, kw
+
+
+def test_spike_breaker_needle_pause_and_forced_exits():
+    import asyncio, copy
+    # config: 12bp/1s jump or |dev|>20bp -> 15s pause; age gate stays off
+    assert CFG["spike_breaker"] == {"enabled": True, "jump_bps": 12.0,
+                                    "jump_window_s": 1.0,
+                                    "dev_abs_max_bps": 20.0,
+                                    "pause_s": 15.0}
+    assert CFG["close_age_gate_ms"] is None
+    br = SpikeBreaker()
+    t0 = 1000.0
+    # normal deviation band 3-9bp, gradual moves, never trips
+    for i, dev in enumerate([3.0, 5.0, 7.0, 9.0, 6.0]):
+        assert br.feed(dev, t0 + i * 0.2) is None
+    assert not br.paused(t0 + 1.0)
+    # exactly at thresholds does not trip (strictly greater)
+    br2 = SpikeBreaker()
+    assert br2.feed(0.0, t0) is None
+    assert br2.feed(12.0, t0 + 0.5) is None
+    br3 = SpikeBreaker()
+    assert br3.feed(20.0, t0) is None
+    assert br3.feed(-20.0, t0 + 5.0) is None
+    # 15:49 ANTH needle: -109 -> -52bp trips on |dev|, pauses 15s,
+    # a fresh needle during the pause renews it
+    br4 = SpikeBreaker()
+    assert br4.feed(-6.0, t0) is None
+    assert "dev_abs" in br4.feed(-109.0, t0 + 0.4)
+    assert br4.paused(t0 + 0.4 + 14.9)
+    assert "dev_abs" in br4.feed(-52.0, t0 + 10.0)
+    assert br4.paused(t0 + 10.0 + 14.9)
+    assert not br4.paused(t0 + 10.0 + 15.1)
+    # jump-only trip: 13bp inside 1s, both inside |dev|<=20
+    br5 = SpikeBreaker()
+    assert br5.feed(-6.0, t0) is None
+    assert "dev_jump" in br5.feed(7.0, t0 + 0.8)
+    assert br5.paused(t0 + 0.8 + 14.9)
+    # same move spread over >1s does not trip (samples expire)
+    br6 = SpikeBreaker()
+    assert br6.feed(-6.0, t0) is None
+    assert br6.feed(0.0, t0 + 0.6) is None
+    assert br6.feed(7.0, t0 + 1.2) is None
+    assert not br6.paused(t0 + 1.2)
+    # tick_position: normal exit blocked while paused, bad-lock and
+    # dividend forced exits are not
+    cfg = copy.deepcopy(CFG)
+    bot = Bot(cfg)
+    now = time.time()
+    bot.io_books["NVDA"] = book(139.99, 140.01)
+    bot.lt_books["NVDA"] = book(140.0, 140.02)
+    for i in range(40):
+        bot.basis_series["NVDA"].add(now - 1200 + i * 30, 0.0)
+    p = {"id": "N-spike", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 300.0 / 140.0, "state": "position", "io_px": 140.0,
+         "ladder_reduce_count": 0, "partial": PartialHedge(10),
+         "position_ts": now, "basis_bps": 0.0,
+         "entry_dev_signed_bps": 6.0,
+         "io_fills": [(300.0 / 140.0, 140.0)],
+         "lt_fills": [(-300.0 / 140.0, 140.05)],
+         "io_fee": 0.0, "lt_fee": 0.0, "close_filled_qty": 0.0}
+    closes, reduces = [], []
+    async def fake_start_close(pp, reason, taker=False):
+        closes.append(reason)
+    async def fake_reduce(pp, net, dev=None):
+        reduces.append((net, dev))
+    bot.start_close = fake_start_close
+    bot._ladder_reduce = fake_reduce
+    bot.unrealized_bps = lambda pp: 3.0
+    # v6.29 target-position: normal per-pair exit suppressed
+    # (aggregate rebalance handles it); forced exits still fire
+    asyncio.run(bot.tick_position(p, now))
+    assert closes == [] and reduces == []
+    # paused: normal close/reduce do not fire
+    closes.clear(); reduces.clear()
+    bot.spike_breakers["NVDA"].feed(-50.0, now)
+    assert bot.spike_paused("NVDA", now)
+    asyncio.run(bot.tick_position(p, now))
+    assert closes == [] and reduces == []
+    # bad-lock forced exit still fires while paused
+    p_bad = dict(p, lt_fills=[(-300.0 / 140.0, 139.9)])
+    asyncio.run(bot.tick_position(p_bad, now))
+    assert len(closes) == 1 and "bad_entry_locked" in closes[0]
+    # dividend forced close still fires while paused
+    closes.clear()
+    cfg["dividend_windows"] = [{
+        "symbol": "NVDA",
+        "start": (datetime.now(timezone(timedelta(hours=8)))
+                  - timedelta(hours=1)).isoformat(),
+        "end": (datetime.now(timezone(timedelta(hours=8)))
+                + timedelta(hours=1)).isoformat()}]
+    bot.cfg = cfg
+    asyncio.run(bot.tick_position(p, now))
+    assert len(closes) == 1 and closes[0] == "dividend_window"
+
+
+def test_v629_target_position():
+    import asyncio
+    assert CFG["target_position"] == {"enabled": True,
+        "rebalance_min_usd": 50.0, "max_order_usd": 400.0,
+        "add_cooldown_s": 30.0, "reduce_cooldown_s": 5.0,
+        "exit_min_net_bps": 0.5, "exit_net_start_bps": 0.5,
+        "exit_net_full_bps": 3.0,
+        "opposite_deviation_clear_net_bps": 0.5}  # v6.42 opposite net0.5 clear
+    # v6.38 raw ranges NVDA4-7/SNDK5-8, base $400-2000 (ANTH removed v6.39)
+    assert target_entry_usd(CFG, 4.0, "NVDA") == 400.0
+    assert abs(target_entry_usd(CFG, 5.5, "NVDA") - 1200.0) < 1e-9
+    assert target_entry_usd(CFG, 7.0, "NVDA") == 2000.0
+    assert target_entry_usd(CFG, 5.0, "SNDK") == 400.0
+    assert target_entry_usd(CFG, 8.0, "SNDK") == 2000.0
+    assert abs(target_entry_usd(CFG, 6.5, "SNDK") - 1200.0) < 1e-9
+    assert CFG["target_formula"]["max_order_usd"] == 400.0
+    assert target_order_usd(CFG, {}, "NVDA", "buy_io", 4.0) == 400.0
+    # v6.37 exit slide only-reduce raw NVDA4-2/SNDK5-3
+    assert target_exit_usd(CFG, 4.0, "NVDA") == 2000.0
+    assert abs(target_exit_usd(CFG, 3.9, "NVDA") - 1900.0) < 1e-9
+    assert abs(target_exit_usd(CFG, 3.8, "NVDA") - 1800.0) < 1e-9
+    assert abs(target_exit_usd(CFG, 3.0, "NVDA") - 1000.0) < 1e-9
+    assert target_exit_usd(CFG, 2.0, "NVDA") == 0.0
+    assert target_exit_usd(CFG, -1.0, "NVDA") == 0.0
+    assert abs(target_exit_usd(CFG, 4.0, "SNDK") - 1000.0) < 1e-9
+    assert target_exit_usd(CFG, 3.0, "SNDK") == 0.0
+    assert target_entry_usd(CFG, 3.99, "NVDA") == 0.0
+    assert target_entry_usd(CFG, 4.99, "SNDK") == 0.0
+    # rebalance diff>50 cap400; tail clear at target0
+    assert target_rebalance_usd(CFG, 0, 50) == 0.0
+    assert target_rebalance_usd(CFG, 0, 500) == 400.0
+    assert target_rebalance_usd(CFG, 500, 400) == -100.0
+    assert target_rebalance_usd(CFG, 500, 470) == 0.0
+    assert target_rebalance_usd(CFG, 40, 0) == -40.0
+    assert target_rebalance_usd(CFG, 500, 0) == -400.0
+    assert target_rebalance_usd(CFG, 2000, 0) == -400.0
+    # round stats flat->flat
+    rows = [{"event": "loss_limit_reset"},
+            {"event": "position_open", "symbol": "SNDK", "qty": 1.0,
+             "io_px": 100.0, "ts": "2026-12-24T23:00:00+08:00"},
+            {"event": "io_fill", "symbol": "SNDK", "qty": 1.0, "px": 100.0},
+            {"event": "lighter_hedge", "symbol": "SNDK",
+             "filled_quote": 100.0},
+            {"event": "dual_close_aborted_io_no_fill", "symbol": "SNDK"},
+            {"event": "pair_closed", "symbol": "SNDK",
+             "net_pnl_usd": 0.05}]
+    st = round_stats_from_journal(rows, "SNDK",
+                                  "2026-12-24T23:10:00+08:00")
+    assert st["volume_usd"] == 200.0 and st["net_pnl_usd"] == 0.05
+    assert st["rebalances"] == 2 and st["rejects"] == 1
+    assert st["duration_s"] == 600.0 and st["peak_exposure_usd"] == 100.0
+    # tick_position normal exit suppressed in target mode
+    bot = Bot(CFG); now = time.time()
+    bot.io_books["NVDA"] = book(139.99, 140.01)
+    bot.lt_books["NVDA"] = book(140.0, 140.02)
+    p = {"id": "x", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 1.0, "io_px": 140.0, "state": "position",
+         "io_fills": [(1.0, 140.0)], "lt_fills": [(-1.0, 140.1)],
+         "entry_dev_signed_bps": 6.0, "ladder_reduce_count": 0,
+         "partial": PartialHedge(10), "position_ts": now,
+         "basis_bps": 0.0, "io_fee": 0.0, "lt_fee": 0.0,
+         "close_filled_qty": 0.0}
+    closes = []
+    async def fake_close(pp, reason, taker=False):
+        closes.append(reason)
+    bot.start_close = fake_close
+    bot.unrealized_bps = lambda pp: 5.0
+    asyncio.run(bot.tick_position(p, now))
+    assert closes == []
+
+
+def test_v632_deviation_ema10():
+    from bot import (deviation_ema_tau_s, ema_deviation_update,
+                     seed_deviation_ema)
+    assert CFG["deviation_ema_tau_s"] is None  # v6.37 EMA removed
+    assert deviation_ema_tau_s(CFG) is None
+    assert deviation_ema_tau_s({}) is None
+    assert CFG.get("pause_new_opens") is False  # v6.37 no-EMA net gate, started
+    # alpha=0.1 per 1s: one 8bp needle from 0 -> 0.8bp, below ANTH 2.4
+    e = ema_deviation_update(0.0, 8.0, 10.0, 1.0)
+    assert abs(e - 0.8) < 1e-9 and e < 2.4
+    # sustained 8bp crosses 2.4 after ~4 samples, converges to 8
+    for _ in range(3):
+        e = ema_deviation_update(e, 8.0, 10.0, 1.0)
+    assert e > 2.4
+    for _ in range(200):
+        e = ema_deviation_update(e, 8.0, 10.0, 1.0)
+    assert abs(e - 8.0) < 0.01
+    # dt capped at 5s: long stale gap cannot snap onto needle
+    e2 = ema_deviation_update(0.0, 8.0, 10.0, 3600.0)
+    assert abs(e2 - 8.0 * (1 - 0.9 ** 5)) < 1e-9
+    # seed replay vs mean
+    now = time.time(); ser = Series(14400)
+    for i in range(120):
+        ser.add(now - 120 + i, 5.0)
+    ema, ts = seed_deviation_ema(ser, 0.0, 10.0, now)
+    assert ema is not None and abs(ema - 5.0) < 0.01
+    # entry_decision mechanism (EMA on in a copy; live CFG is no-EMA)
+    cfg_ema = dict(CFG, deviation_ema_tau_s=10.0)
+    io, lt = book(99.95, 100.05), book(100.0, 100.02)
+    sp = locked_spreads(io, lt, 100)
+    cfg_sym = {"entry_locked_min_bps": 3.0, "basis_deviation_min_bps": 2.4,
+               "raw_deviation_min_bps": 6.0}
+    basis, rt = _v2_series(sp, now, basis_offset=-8.0)
+    # needle: raw ~8 but EMA 0.8 < 2.4 blocked
+    d, reason = entry_decision("ANTH", cfg_sym, sp, basis, rt, now, cfg_ema,
+                               ema_dev_bps=0.8)
+    assert d is None and "basis dev" in reason, reason
+    # sustained: EMA 2.5 over gate and raw >=6 allowed
+    d, info = entry_decision("ANTH", cfg_sym, sp, basis, rt, now, cfg_ema,
+                             ema_dev_bps=2.5)
+    assert d == "buy_io" and info["basis_deviation_bps"] == 2.5
+    assert info["basis_deviation_raw_bps"] > 7.0
+    # concentration +1bp
+    assert CFG["target_formula"]["concentration_extra_bps"] == 1.0
+
+
+def test_v634_raw_deviation_gate():
+    # config: NVDA4/SNDK5 raw gate retained (redundant no-EMA)
+    assert CFG["symbols"]["NVDA"]["raw_deviation_min_bps"] == 4.0
+    assert CFG["symbols"]["SNDK"]["raw_deviation_min_bps"] == 5.0
+    now = time.time()
+    io, lt = book(99.95, 100.05), book(100.0, 100.02)
+    sp = locked_spreads(io, lt, 100)
+    cfg_ema = dict(CFG, deviation_ema_tau_s=10.0)
+    cfg_sym = dict(CFG["symbols"]["NVDA"], basis_deviation_min_bps=1.6)
+    # EMA over 1.6 but raw only ~1.5 <4 blocked by raw gate
+    basis, rt = _v2_series(sp, now, basis_offset=-1.5)
+    d, reason = entry_decision("NVDA", cfg_sym, sp, basis, rt, now, cfg_ema,
+                               ema_dev_bps=1.65)
+    assert d is None and "raw dev" in reason, reason
+    # raw >=4 same direction: allowed
+    basis, rt = _v2_series(sp, now, basis_offset=-8.0)
+    d, info = entry_decision("NVDA", cfg_sym, sp, basis, rt, now, cfg_ema,
+                             ema_dev_bps=1.65)
+    assert d == "buy_io" and info["basis_deviation_raw_bps"] >= 4.0
+    # opposite EMA direction: raw same-direction check blocks
+    d, reason = entry_decision("NVDA", cfg_sym, sp, basis, rt, now, cfg_ema,
+                               ema_dev_bps=-1.65)
+    assert d is None and "raw dev" in reason, reason
+
+
+
+def test_v637_exit_net_gate_no_ema():
+    import asyncio
+    # live config: EMA off, raw ranges, gate 0.5bp, started
+    assert CFG["deviation_ema_tau_s"] is None
+    assert CFG["target_position"]["exit_min_net_bps"] == 0.5
+    assert CFG.get("pause_new_opens") is False
+    # gate unit: fee-inclusive net <0.5 holds, >=0.5 reduces;
+    # opposite deviation alone does not bypass, forced does
+    assert not target_reduce_net_gate_ok(CFG, 0.49, 1.0)
+    assert not target_reduce_net_gate_ok(CFG, None, 1.0)
+    assert target_reduce_net_gate_ok(CFG, 0.5, 1.0)
+    assert not target_reduce_net_gate_ok(CFG, -5.0, -0.1)  # opposite
+    assert target_reduce_net_gate_ok(CFG, 0.5, -0.1)
+    assert target_reduce_net_gate_ok(CFG, -5.0, 1.0, forced=True)
+    # net_bps口径含费: unrealized_bps = entry lock + executable
+    # exit - 2*(io taker 0.9 + Lighter 0) = -1.8bp fees
+    bot = Bot(CFG); now = time.time()
+    bot.io_books["NVDA"] = book(139.99, 140.01)
+    bot.lt_books["NVDA"] = book(140.0, 140.02)
+    p = {"id": "x", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 1.0, "io_px": 140.0, "state": "position",
+         "io_fills": [(1.0, 140.0)], "lt_fills": [(-1.0, 140.14)],
+         "entry_dev_signed_bps": 6.0, "ladder_reduce_count": 0,
+         "partial": PartialHedge(10), "position_ts": now,
+         "basis_bps": 0.0, "io_fee": 0.0, "lt_fee": 0.0,
+         "close_filled_qty": 0.0, "entry_locked_bps": 10.0}
+    realized = realized_entry_locked_bps("buy_io", p["io_fills"],
+                                         p["lt_fills"])
+    exit_exec = executable_exit_bps(bot.io_books["NVDA"],
+                                    bot.lt_books["NVDA"],
+                                    "buy_io", 140.0)
+    assert abs(bot.unrealized_bps(p)
+               - (realized + exit_exec - 1.8)) < 1e-9
+    # integration v6.38 net sliding: dev collapsed but net<3 ->
+    # remain per net curve (net0.5 remain100% hold); net3 -> clear;
+    # opposite dev + net<0.5 -> hold; bad-lock -> clear
+    sp = locked_spreads(bot.io_books["NVDA"], bot.lt_books["NVDA"],
+                        CFG["notional_usd"])
+    closes = []
+    async def fake_close(pp, reason, taker=False):
+        closes.append(reason)
+    bot.start_close = fake_close
+    bot.pairs = {"x": p}
+    for dev, net, lt_px, expect in [
+            (1.0, 0.49, 140.14, 0),   # net<0.5: hold
+            (1.0, 0.5, 140.14, 0),    # net0.5: remain100% hold
+            (1.0, 3.0, 140.14, 1),    # net3: clear
+            (-1.0, -5.0, 140.14, 0),  # opposite alone: hold
+            (-1.0, 3.0, 140.14, 1),   # opposite + net3: clear
+            (1.0, -5.0, 139.9, 1)]:   # bad-lock: forced clear
+        closes.clear()
+        bot._target_last_reduce = {}
+        bot._target_peak_usd = {}
+        bot.basis_series["NVDA"] = Series(14400)
+        for i in range(10):
+            bot.basis_series["NVDA"].add(now - 10 + i,
+                                         sp["basis_bps"] - dev)
+        p["lt_fills"] = [(-1.0, lt_px)]
+        bot.unrealized_bps = lambda pp, n=net: n
+        asyncio.run(bot._target_rebalance_reduce(now))
+        assert len(closes) == expect, (dev, net, lt_px, closes)
+
+
+def test_tg_round_first_open_push_only():
+    import tempfile
+    import tg_push_io as tg
+    open_row = {"event": "position_open", "symbol": "NVDA",
+                "direction": "buy_io", "qty": 1.063,
+                "target_position": True, "io_filled": 1.063,
+                "lt_filled": 1.063, "io_fills": [[1.063, 141.13]],
+                "entry_dev_signed_bps": 4.52,
+                "realized_entry_locked_bps": 5.10,
+                "ts": "2026-12-25T03:50:00+08:00"}
+    tr = tg.Tracker()
+    msg = tg.event_msg(open_row, tr)
+    assert "开仓 NVDA" in msg and "$150/腿" in msg, msg
+    assert "偏离 +4.52bp" in msg and "真实锁定 +5.10bp" in msg, msg
+    # add within the round: silent
+    assert tg.event_msg(open_row, tr) is None
+    # round end pushes PnL and resets; next round pushes again
+    close = {"event": "round_closed", "symbol": "NVDA",
+             "net_pnl_usd": -0.03, "volume_usd": 600, "duration_s": 120,
+             "rebalances": 2, "rejects": 1, "peak_exposure_usd": 150,
+             "ts": "2026-12-25T03:52:00+08:00"}
+    assert "回合结束" in tg.event_msg(close, tr)
+    assert "开仓 NVDA" in tg.event_msg(open_row, tr)
+    # unhedged first fill: no open push (naked alert covers it)
+    tr2 = tg.Tracker()
+    assert tg.event_msg(dict(open_row, lt_filled=0), tr2) is None
+    assert "NVDA" not in tr2.round_open
+    # watcher restart mid-round: seeded, adds do not re-push
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "journal.jsonl")
+        with open(path, "w") as f:
+            for r in (open_row,
+                      dict(open_row, symbol="SNDK"),
+                      dict(close, symbol="SNDK")):
+                f.write(json.dumps(r) + "\n")
+        tr3 = tg.seed_reduce_pnl(tg.Tracker(), path)
+        assert tr3.round_open == {"NVDA"}, tr3.round_open
+        assert tg.event_msg(open_row, tr3) is None
+
+def test_v63_net_tier_staged_reduce():
+    # superseded by v6.29 target-position (see test_v629)
+    assert target_position_cfg(CFG)["enabled"]
+    assert exit_ladder_params(CFG, "SNDK") is None
+
+def test_v66_target_formula_sliding():
+    # superseded by v6.29 target-position (see test_v629)
+    assert target_position_cfg(CFG)["enabled"]
+    assert exit_ladder_params(CFG, "SNDK") is None
+
+def test_v69_marginal_gate_25_and_bad_entry_cooldown_3m():
+    import asyncio
+    # v6.9 config: marginal gate 2.5bp, bad-lock cooldown 180s,
+    # bad-entry exit threshold itself unchanged at -2bp.
+    assert CFG["dual_taker_min_marginal_edge_bps"] == 2.5
+    assert CFG["bad_entry_cooldown_s"] == 180.0
+    assert CFG["bad_entry_exit_bps"] == -2.0
+    # Marginal edge 2.33bp (2026-12-23 SNDK bad pairs): passed the
+    # old 0.9 gate, blocked by 2.5; edge 3bp still passes.
+    io = book(85.88, 85.90)
+    lt = book(85.92, 85.94)  # buy_io edge=(85.92/85.90-1)*1e4=2.33bp
+    assert plan_crossable(io, lt, "buy_io", 1.0, 0.9) is not None
+    assert plan_crossable(io, lt, "buy_io", 1.0, 2.5) is None
+    lt2 = book(85.926, 85.94)  # edge ~3.03bp
+    assert plan_crossable(io, lt2, "buy_io", 1.0, 2.5) is not None
+    # Cooldown: bad lock sets 180s for that symbol only, repeat
+    # ticks do not extend/journal-spam, expiry clears it.
+    bot = Bot(CFG)
+    events = []
+    bot.journal = type("J", (), {
+        "write": lambda self, ev, **kw: events.append((ev, kw)),
+        "rows": lambda self: [],
+        "realized_pnl": lambda self: (0.0, 0.0)})()
+    now = time.time()
+    until = bot._note_bad_entry("SNDK", -16.30, now)
+    assert abs(until - (now + 180.0)) < 1e-6
+    assert bot.bad_entry_cooldown_remaining("SNDK", now + 60) == 120.0
+    assert bot.bad_entry_cooldown_remaining("NVDA", now) == 0.0
+    assert bot.bad_entry_cooldown_remaining("SNDK", now + 181) == 0.0
+    assert bot._note_bad_entry("SNDK", -16.30, now + 10) == until
+    assert [ev for ev, _ in events] == ["bad_entry_cooldown"]
+    # try_open is blocked during cooldown (before balance precheck)
+    info = {"io_px": 85.90, "entry": 6.0, "roundtrip": 0.0,
+            "basis_bps": 0.0, "order_usd": 300.0}
+    assert asyncio.run(bot.try_open("SNDK", "buy_io", info)) is False
+    # tick_position bad-entry exit also starts the cooldown
+    bot2, pair, _, _ = _fake_bot(0.736)
+    pair["partial"].take()
+    pair.update(lt_fills=[(-0.736, 135.50)], hedged_qty=0.736,
+                position_ts=time.time(), basis_bps=0.0)
+    bot2.journal = bot.journal
+    events.clear()
+    bot2.io_books["NVDA"] = book(135.80, 135.84)
+    closes = []
+    async def fake_start_close(p, reason, taker=False):
+        closes.append(reason)
+    bot2.start_close = fake_start_close
+    t0 = time.time()
+    asyncio.run(bot2.tick_position(pair, t0))
+    assert len(closes) == 1 and "bad_entry_locked" in closes[0]
+    assert bot2.bad_entry_cooldown_remaining("NVDA", t0) > 179.0
+    assert any(ev == "bad_entry_cooldown" for ev, _ in events)
+
+
+def test_v616_io_market_wide_bound_lt_unchanged():
+    # io leg limit widens 50bp, Lighter leg keeps 1.5bp bound;
+    # depth/marginal gating unchanged.
+    io = Book(bids=[(99.9, 10)], asks=[(100.0, 10)], ts=time.time())
+    lt = Book(bids=[(100.05, 10)], asks=[(100.15, 10)], ts=time.time())
+    plan = plan_crossable(io, lt, "buy_io", 1.0, 0.9,
+                          slippage_bps=1.5, io_slippage_bps=50.0)
+    assert abs(plan["io_limit_px"] - 100.0 * 1.005) < 1e-9, plan
+    assert abs(plan["lt_limit_px"] - 100.05 * 0.99985) < 1e-9, plan
+    plan2 = plan_crossable(io, lt, "sell_io", 1.0, -1e9,
+                           slippage_bps=3.0, io_slippage_bps=50.0)
+    assert abs(plan2["io_limit_px"] - 99.9 * 0.995) < 1e-9, plan2
+    assert abs(plan2["lt_limit_px"] - 100.15 * 1.0003) < 1e-9, plan2
+    # default (no io slip) keeps old tight io bound
+    plan3 = plan_crossable(io, lt, "buy_io", 1.0, 0.9, slippage_bps=1.5)
+    assert abs(plan3["io_limit_px"] - 100.0 * 1.00015) < 1e-9, plan3
+
+
+def test_v617_lt_pending_circuit_and_halt_blocks_io_close():
+    # 2026-12-24 NVDA: Lighter pending clog (21506) + HALT only
+    # stopping new opens let the bot keep closing io legs -> naked.
+    from bot import lt_pending_err, lt_circuit_backoff_s
+    import asyncio, inspect
+    assert lt_pending_err("code=21506 too many pending txs")
+    assert lt_pending_err("lighter_circuit_open:3.0s")
+    assert not lt_pending_err("canceled-reduce-only")
+    assert [lt_circuit_backoff_s(i) for i in (1, 2, 3, 4, 5, 9)] == \
+        [2.0, 5.0, 15.0, 30.0, 60.0, 60.0]
+    # nonce: create_order must not pass explicit api_key_index
+    # (that bypasses SDK NonceManager local increment + lock)
+    src = inspect.getsource(LighterClient._ioc_order_actual)
+    assert "api_key_index=self.key_index" not in src
+    assert "lighter_circuit_open" in src
+    # circuit gate: no send while open, client_idx not consumed
+    bot = Bot(CFG)
+    bot.lt.meta["NVDA"] = {"market_id": 110, "size_decimals": 3,
+                           "price_decimals": 3}
+    bot.lt._trip_circuit("code=21506 too many pending txs")
+    assert 0 < bot.lt.circuit_remaining_s() <= 2.0
+    fq, fqte, err = asyncio.run(bot.lt.ioc_order(
+        "NVDA", False, 1.0, 140.0, True, 424242))
+    assert fq == 0 and lt_pending_err(err)
+    assert 424242 not in bot.lt._order_sent
+    bot.lt._clear_circuit()
+    assert bot.lt.circuit_remaining_s() == 0.0
+    # HALT gate: balanced pair close blocked, state back to position
+    events = []
+    bot.journal = type("J", (), {
+        "write": lambda self, ev, **kw: events.append((ev, kw)),
+        "rows": lambda self: [],
+        "realized_pnl": lambda self: (0.0, 0.0)})()
+    bot.io_books["NVDA"] = book(137.9, 137.92)
+    bot.lt_books["NVDA"] = book(137.9, 137.92)
+    p = {"id": "N-halt", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 1.0, "state": "closing", "io_px": 135.0,
+         "io_fills": [(1.0, 135.0)], "lt_fills": [(-1.0, 135.1)],
+         "io_fee": 0.0, "lt_fee": 0.0, "close_filled_qty": 0.0,
+         "partial": PartialHedge(10)}
+    bot.pairs[p["id"]] = p
+    bot.halt("parallel close lt unknown outcome NVDA")
+    blocked, reason, retry = bot._lt_blocked()
+    assert blocked and "safety_halt" in reason and retry == 30.0
+    asyncio.run(bot._dual_close(p, "target_exit_full", 1.0))
+    assert p["state"] == "position"
+    assert p["close_cooldown_until"] > time.time() + 20
+    assert any(ev == "dual_close_blocked_halt" for ev, _ in events)
+    # try_open blocked while circuit open
+    bot2 = Bot(CFG)
+    bot2.lt._trip_circuit("21506")
+    info = {"io_px": 137.9, "entry": 6.0, "roundtrip": 0.0,
+            "basis_bps": 0.0, "order_usd": 300.0}
+    assert asyncio.run(bot2.try_open("NVDA", "buy_io", info)) is False
+
+    # loss-limit HALT must NOT block exits
+    bot3 = Bot(CFG)
+    bot3.halt("loss limit today=-8.20 total=-13.60")
+    assert bot3._lt_blocked()[0] is False
+
+
+def test_v618_sliding_slip_and_io_first_config():
+    from bot import sliding_slip_bps
+    assert CFG["dual_taker_parallel"] is False
+    assert "io_market_slippage_bps" not in CFG
+    assert CFG["daily_loss_halt_usd"] == 1.5
+    assert CFG["cumulative_loss_halt_usd"] == 1.5
+    # open fixed 1.5 regardless of edge (user corrected)
+    for e in (None, 2.5, 4.0, 8.0, 20.0):
+        assert sliding_slip_bps(CFG, "open", e) == 1.5
+    # close: net2->1, net3->2, net>=6->4 cap, always <=net-1
+    assert sliding_slip_bps(CFG, "close", 2.0) == 1.0
+    assert sliding_slip_bps(CFG, "close", 2.5) == 1.5
+    assert sliding_slip_bps(CFG, "close", 3.0) == 2.0
+    assert abs(sliding_slip_bps(CFG, "close", 4.5) - 3.0) < 1e-9
+    assert sliding_slip_bps(CFG, "close", 6.0) == 4.0
+    assert sliding_slip_bps(CFG, "close", 12.0) == 4.0
+    for net in (2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 9.0):
+        assert sliding_slip_bps(CFG, "close", net) <= net - 1.0 + 1e-9
+    # forced/bad exits (net<2) keep 3bp to execute
+    assert sliding_slip_bps(CFG, "close", None) == 3.0
+    assert sliding_slip_bps(CFG, "close", -5.0) == 3.0
+    assert sliding_slip_bps(CFG, "close", 1.0) == 3.0
+
+
+def test_v620_thick_thin_nvda_anth_dev_exit():
+    # superseded by v6.29 target-position (see test_v629)
+    assert target_position_cfg(CFG)["enabled"]
+    assert exit_ladder_params(CFG, "SNDK") is None
+
+
+
+def test_v638_entry400_net_slide_05_3():
+    # net sliding remain = fraction of round peak, linear 0.5->3
+    assert target_net_exit_usd(CFG, 400.0, 0.49) == 400.0
+    assert target_net_exit_usd(CFG, 400.0, 0.5) == 400.0
+    assert abs(target_net_exit_usd(CFG, 400.0, 1.75) - 200.0) < 1e-9
+    assert target_net_exit_usd(CFG, 400.0, 3.0) == 0.0
+    assert target_net_exit_usd(CFG, 400.0, 5.0) == 0.0
+    assert target_net_exit_usd(CFG, 2000.0, 0.5) == 2000.0
+    assert abs(target_net_exit_usd(CFG, 2000.0, 1.0) - 1600.0) < 1e-9
+    assert abs(target_net_exit_usd(CFG, 2000.0, 1.75) - 1000.0) < 1e-9
+    assert abs(target_net_exit_usd(CFG, 2000.0, 2.5) - 400.0) < 1e-9
+    assert target_net_exit_usd(CFG, 2000.0, 3.0) == 0.0
+    assert target_net_exit_usd(CFG, 400.0, None) is None
+    # diff>50: $400 peak first reduce needs net ~0.8125
+    assert target_rebalance_usd(
+        CFG, 400.0, target_net_exit_usd(CFG, 400.0, 0.8)) == 0.0
+    assert target_rebalance_usd(
+        CFG, 400.0, target_net_exit_usd(CFG, 400.0, 0.9)) < -50.0
+    # $2000 peak net>=3 clear capped single $400
+    assert target_rebalance_usd(
+        CFG, 2000.0, target_net_exit_usd(CFG, 2000.0, 3.0)) == -400.0
+
+
+def test_v639_stop_anth_two_symbol():
+    # ANTH removed from every live config section: no subscription,
+    # sampling/basis, stale vote, dividend or ratio reference remains.
+    assert set(CFG["symbols"]) == {"NVDA", "SNDK"}
+    assert "ANTH" not in CFG["expected_meta"]
+    assert "ANTH" not in CFG["ladder"]["thresholds_bps"]
+    assert "ANTH" not in CFG["ladder"]["max_tiers_per_symbol"]
+    assert "ANTH" not in CFG["target_formula"]["per_symbol"]
+    assert all(w.get("symbol") != "ANTH" for w in CFG["dividend_windows"])
+    assert not trade_enabled(CFG, "ANTH")
+    bot = Bot(CFG)
+    assert bot.symbols == ["NVDA", "SNDK"]
+    assert set(bot.io_books) == {"NVDA", "SNDK"}
+    assert set(bot.lt_books) == {"NVDA", "SNDK"}
+    assert set(bot.basis_series) == {"NVDA", "SNDK"}
+    # 2-symbol stale majority: one stale pauses only itself, both is global.
+    assert not majority_stale([], bot.symbols)
+    assert not majority_stale(["NVDA"], bot.symbols)
+    assert not majority_stale(["SNDK"], bot.symbols)
+    assert majority_stale(["NVDA", "SNDK"], bot.symbols)
+    # concentration +1bp still applies between the two remaining symbols;
+    # same-symbol adds are unrestricted.
+    held_nvda = {"1": {"symbol": "NVDA", "state": "position"}}
+    assert not concentration_ok(CFG, held_nvda, "SNDK", 6.0)
+    assert concentration_ok(CFG, held_nvda, "SNDK", 6.01)
+    assert concentration_ok(CFG, held_nvda, "NVDA", 4.0)
+    held_sndk = {"1": {"symbol": "SNDK", "state": "position"}}
+    assert not concentration_ok(CFG, held_sndk, "NVDA", 5.0)
+    assert concentration_ok(CFG, held_sndk, "NVDA", 5.01)
+    # unchanged v6.38 parameters
+    assert CFG["pause_new_opens"] is False
+    assert CFG["deviation_ema_tau_s"] is None
+    assert CFG["target_formula"]["per_symbol"]["NVDA"]["dev_min_bps"] == 4.0
+    assert CFG["target_formula"]["per_symbol"]["NVDA"]["dev_max_bps"] == 7.0
+    assert CFG["target_formula"]["per_symbol"]["SNDK"]["dev_min_bps"] == 5.0
+    assert CFG["target_formula"]["per_symbol"]["SNDK"]["dev_max_bps"] == 8.0
+    assert CFG["target_formula"]["usd_min"] == 400.0
+    assert CFG["target_formula"]["max_order_usd"] == 400.0
+    assert CFG["target_position"]["max_order_usd"] == 400.0
+    assert CFG["target_position"]["exit_net_start_bps"] == 0.5
+    assert CFG["target_position"]["exit_net_full_bps"] == 3.0
+    assert CFG["dual_taker_min_marginal_edge_bps"] == 2.5
+    assert CFG["target_position"]["add_cooldown_s"] == 30.0
+    assert CFG["target_position"]["reduce_cooldown_s"] == 5.0
+    assert CFG["target_formula"]["max_exposure_usd"] == 2000.0
+
+
+def test_v640_remove_opposite_deviation_forced_clear():
+    import asyncio
+    now = time.time()
+    bot = Bot(CFG)
+    bot.io_books["NVDA"] = book(139.99, 140.01)
+    bot.lt_books["NVDA"] = book(140.0, 140.02)
+    sp = locked_spreads(bot.io_books["NVDA"], bot.lt_books["NVDA"],
+                        CFG["notional_usd"])
+    p = {"id": "x", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 1.0, "io_px": 140.0, "state": "position",
+         "io_fills": [(1.0, 140.0)], "lt_fills": [(-1.0, 140.14)],
+         "entry_dev_signed_bps": 6.0, "ladder_reduce_count": 0,
+         "partial": PartialHedge(10), "position_ts": now,
+         "basis_bps": 0.0, "io_fee": 0.0, "lt_fee": 0.0,
+         "close_filled_qty": 0.0, "entry_locked_bps": 10.0}
+    bot.pairs = {"x": p}
+    bot.journal.write = lambda *a, **k: None
+    closes, partials = [], []
+    async def fake_close(pp, reason, taker=False):
+        closes.append(reason)
+    async def fake_dual(pp, reason, qty, partial=False):
+        partials.append((qty, partial, reason))
+    bot.start_close = fake_close
+    bot._dual_close = fake_dual
+
+    def run(dev, net, lt_px=140.14):
+        closes.clear(); partials.clear()
+        p["state"] = "position"; p["qty"] = 1.0
+        p["lt_fills"] = [(-1.0, lt_px)]
+        bot._target_last_reduce = {}; bot._target_peak_usd = {}
+        bot.basis_series["NVDA"] = Series(14400)
+        for i in range(10):
+            bot.basis_series["NVDA"].add(now - 10 + i,
+                                         sp["basis_bps"] - dev)
+        bot.unrealized_bps = lambda pp, n=net: n
+        asyncio.run(bot._target_rebalance_reduce(now))
+        return list(closes), list(partials)
+
+    # Opposite deviation alone: net<0.5 / unknown holds, no target0.
+    assert run(-5.0, -5.0) == ([], [])
+    assert run(-5.0, 0.49) == ([], [])
+    assert run(-5.0, None) == ([], [])
+    # v6.42: opposite deviation with net>=0.5 targets 0/full clear
+    # (this $140 lot fits one <=$400 piece), no 0.5-3 sliding.
+    for net in (0.5, 1.75, 3.0):
+        c, part = run(-5.0, net)
+        assert len(c) == 1 and part == [], (net, c, part)
+        assert "opposite_net_clear" in c[0]
+    # Bad-lock still forces clear even at negative net.
+    c, part = run(-5.0, -5.0, lt_px=139.9)
+    assert len(c) == 1 and part == []
+    # Dividend window still forces clear even at negative net.
+    cfg = json.loads(json.dumps(CFG))
+    cst = timezone(timedelta(hours=8))
+    start = datetime.now(cst) - timedelta(hours=2)
+    end = datetime.now(cst) + timedelta(hours=2)
+    cfg["dividend_windows"] = [{
+        "symbol": "NVDA", "start": start.isoformat(),
+        "end": end.isoformat()}]
+    bot.cfg = cfg
+    try:
+        c, part = run(-5.0, -5.0)
+        assert len(c) == 1 and part == []
+    finally:
+        bot.cfg = CFG
+
+
+def test_v641_first_entry_eff_gate():
+    # Config exact: first only, margin3.5, recent20, min sample5.
+    assert CFG["first_entry_gate"] == {
+        "blocked_log_interval_s": 30.0, "enabled": True,
+        "offset_min_samples": 5, "offset_window": 20,
+        "plan_margin_min_bps": 3.5}
+    assert CFG["dual_taker_min_marginal_edge_bps"] == 2.5
+    # NVDA boundary: offset_roll=-4.5, plan8.5 -> eff4.0 passes.
+    d = first_entry_gate_decision(CFG, {}, "NVDA", 8.5, [-4.5] * 20)
+    assert d["allowed"] and d["first"] and d["eff_bps"] == 4.0
+    assert d["threshold_bps"] == 4.0 and d["sample"] == 20
+    d = first_entry_gate_decision(CFG, {}, "NVDA", 8.49, [-4.5] * 20)
+    assert not d["allowed"] and "eff" in d["reasons"][0]
+    # Plan margin boundary applies even when eff is thick.
+    assert first_entry_gate_decision(
+        CFG, {}, "SNDK", 3.5, [2.0] * 20)["allowed"]
+    d = first_entry_gate_decision(CFG, {}, "SNDK", 3.49, [2.0] * 20)
+    assert not d["allowed"] and "plan_margin" in d["reasons"][0]
+    # SNDK threshold5; sample<5 records only (eff not gated),
+    # sample=5 gates eff. Margin3.5 still gates with no sample.
+    assert first_entry_gate_decision(
+        CFG, {}, "SNDK", 3.5, [-10.0] * 4)["allowed"]
+    assert not first_entry_gate_decision(
+        CFG, {}, "SNDK", 3.5, [-10.0] * 5)["allowed"]
+    assert not first_entry_gate_decision(
+        CFG, {}, "NVDA", 3.49, [])["allowed"]
+    assert first_entry_gate_decision(
+        CFG, {}, "NVDA", 3.5, [])["allowed"]
+    # Other symbol held: eff threshold +1 concentration.
+    held_sndk = {"1": {"symbol": "SNDK", "state": "position"}}
+    d = first_entry_gate_decision(
+        CFG, held_sndk, "NVDA", 8.5, [-4.5] * 20)
+    assert not d["allowed"] and d["threshold_bps"] == 5.0
+    assert first_entry_gate_decision(
+        CFG, held_sndk, "NVDA", 9.5, [-4.5] * 20)["allowed"]
+    # Add exempt: same symbol active keeps margin2.5/no eff gate.
+    held_nvda = {"1": {"symbol": "NVDA", "state": "position"}}
+    d = first_entry_gate_decision(
+        CFG, held_nvda, "NVDA", 2.5, [-10.0] * 20)
+    assert d["allowed"] and not d["first"]
+    # Journal seed: sent attempts + blocked rows, recent20 only.
+    rows = []
+    for i in range(25):
+        rows.append({"event": "dual_open_start", "symbol": "NVDA",
+                     "direction": "buy_io",
+                     "entry_dev_signed_bps": 4.0 + i,
+                     "plan_avg_edge_bps": 8.0})
+    rows.append({"event": "first_entry_gate_blocked",
+                 "symbol": "SNDK", "direction": "sell_io",
+                 "offset_bps": 1.25})
+    rows.append({"event": "dual_open_start", "symbol": "ANTH",
+                 "direction": "buy_io", "entry_dev_signed_bps": 9,
+                 "plan_avg_edge_bps": 3})
+    hist = offset_history_from_journal(rows, ["NVDA", "SNDK"], 20)
+    assert hist[("NVDA", "buy_io")] == [float(i - 4)
+                                         for i in range(5, 25)]
+    assert hist[("SNDK", "sell_io")] == [1.25]
+    assert hist[("NVDA", "sell_io")] == []
+    # Bot integration: blocked logs/journals/samples once per 30s;
+    # allowed records attempt after decision.
+    bot = Bot(CFG); bot.pairs = {}
+    bot._offset_history = {("NVDA", "buy_io"): [-4.5] * 20}
+    bot._first_entry_block_log_ts = {}
+    writes = []
+    bot.journal.write = lambda event, **kw: writes.append((event, kw))
+    info = {"basis_deviation_bps": 4.37}
+    assert not bot._first_entry_gate_ok(
+        "NVDA", "buy_io", info, {"avg_edge_bps": 7.23})
+    assert len(writes) == 1
+    assert writes[0][0] == "first_entry_gate_blocked"
+    assert writes[0][1]["sample"] == 20
+    assert abs(writes[0][1]["eff_bps"] - 2.73) < 1e-9
+    assert len(bot._offset_history[("NVDA", "buy_io")]) == 20
+    assert not bot._first_entry_gate_ok(
+        "NVDA", "buy_io", info, {"avg_edge_bps": 7.23})
+    assert len(writes) == 1  # throttled
+    assert bot._first_entry_gate_ok(
+        "NVDA", "buy_io", {"basis_deviation_bps": 6.0},
+        {"avg_edge_bps": 8.5})
+
+
+def test_v642_opposite_deviation_net05_clear():
+    import asyncio
+    assert CFG["target_position"][
+        "opposite_deviation_clear_net_bps"] == 0.5
+    assert CFG["target_position"]["max_order_usd"] == 400.0
+    assert CFG["target_position"]["reduce_cooldown_s"] == 5.0
+    # Helper boundaries: strict opposite sign, net unknown/<0.5 hold.
+    assert not opposite_deviation_net_clear(CFG, -5.0, 0.49)
+    assert opposite_deviation_net_clear(CFG, -5.0, 0.5)
+    assert not opposite_deviation_net_clear(CFG, -5.0, None)
+    assert not opposite_deviation_net_clear(CFG, 0.0, 3.0)
+    assert not opposite_deviation_net_clear(CFG, 5.0, 3.0)
+
+    now = time.time()
+    bot = Bot(CFG)
+    bot.io_books["NVDA"] = book(139.99, 140.01)
+    bot.lt_books["NVDA"] = book(140.0, 140.02)
+    sp = locked_spreads(bot.io_books["NVDA"], bot.lt_books["NVDA"],
+                        CFG["notional_usd"])
+    p = {"id": "x", "symbol": "NVDA", "direction": "buy_io",
+         "qty": 1.0, "io_px": 140.0, "state": "position",
+         "io_fills": [(1.0, 140.0)], "lt_fills": [(-1.0, 140.14)],
+         "entry_dev_signed_bps": 6.0, "ladder_reduce_count": 0,
+         "partial": PartialHedge(10), "position_ts": now,
+         "basis_bps": 0.0, "io_fee": 0.0, "lt_fee": 0.0,
+         "close_filled_qty": 0.0, "entry_locked_bps": 10.0}
+    bot.pairs = {"x": p}
+    writes = []
+    bot.journal.write = lambda event, **kw: writes.append((event, kw))
+    closes, partials = [], []
+    async def fake_close(pp, reason, taker=False):
+        closes.append(reason)
+    async def fake_dual(pp, reason, qty, partial=False):
+        partials.append((qty, partial, reason))
+    bot.start_close = fake_close
+    bot._dual_close = fake_dual
+
+    def run(dev, net, qty=1.0, lt_px=140.14):
+        closes.clear(); partials.clear(); writes.clear()
+        p["state"] = "position"; p["qty"] = qty
+        p["io_fills"] = [(qty, 140.0)]
+        p["lt_fills"] = [(-qty, lt_px)]
+        bot._target_last_reduce = {}; bot._target_peak_usd = {}
+        bot.basis_series["NVDA"] = Series(14400)
+        for i in range(10):
+            bot.basis_series["NVDA"].add(now - 10 + i,
+                                         sp["basis_bps"] - dev)
+        bot.unrealized_bps = lambda pp, n=net: n
+        asyncio.run(bot._target_rebalance_reduce(now))
+        return list(closes), list(partials), list(writes)
+
+    # Opposite: 0.49/unknown hold; 0.5 full-clears this <=$400 lot.
+    assert run(-5.0, 0.49)[:2] == ([], [])
+    assert run(-5.0, None)[:2] == ([], [])
+    c, part, rows = run(-5.0, 0.5)
+    assert len(c) == 1 and part == [] and "opposite_net_clear" in c[0]
+    assert rows[0][1]["target_usd"] == 0.0
+    assert rows[0][1]["opposite_net_clear"] is True
+    # Non-opposite keeps net0.5-3 sliding: net1.75 -> remain 50%.
+    c, part, rows = run(5.0, 1.75)
+    assert c == [] and len(part) == 1 and part[0][1] is True
+    assert abs(part[0][0] - 0.5) < 1e-9, part
+    assert rows[0][1]["opposite_net_clear"] is False
+    # Large opposite-clear still sends only one <=$400 piece now;
+    # existing 5s reduce cooldown governs following pieces.
+    c, part, rows = run(-5.0, 0.5, qty=10.0)
+    assert c == [] and len(part) == 1 and part[0][1] is True
+    assert abs(part[0][0] * 140.0 - 400.0) < 1.0, part
+    assert rows[0][1]["order_usd"] == 400.0
+    # Bad-lock unchanged: forced clear even opposite + negative net.
+    c, part, _ = run(-5.0, -5.0, lt_px=139.9)
+    assert len(c) == 1 and part == []
+
+
 if __name__ == "__main__":
     import traceback
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
@@ -1821,70 +2980,3 @@ if __name__ == "__main__":
     raise SystemExit(1 if failed else 0)
 
 
-def test_v63_net_tier_staged_reduce():
-    import asyncio
-    bot = Bot(CFG)
-    now = time.time()
-    # $300 NVDA pair (qty ~2.14 @140), basis mean seeded at 0
-    for i in range(40):
-        bot.basis_series["NVDA"].add(now - 1200 + i * 30, 0.0)
-    p = {"id": "N-tier", "symbol": "NVDA", "direction": "buy_io",
-         "qty": 300.0 / 140.0, "state": "position", "io_px": 140.0,
-         "ladder_reduce_count": 0, "partial": PartialHedge(10),
-         "position_ts": now, "basis_bps": 0.0,
-         "io_fills": [(300.0 / 140.0, 140.0)],
-         "lt_fills": [(-300.0 / 140.0, 140.1)],
-         "io_fee": 0.0, "lt_fee": 0.0, "close_filled_qty": 0.0}
-    sp_dev0 = {"basis_bps": 0.0}   # dev 0 <= 1 regressed
-    sp_dev5 = {"basis_bps": 5.0}   # dev 5 > 1 not regressed
-    # tier 1: net<1 no, net>=1 + regressed yes, net 1-2.99 unregressed no
-    assert bot._ladder_next_net_tier(p) == 1.0
-    assert not bot._ladder_reduce_due(p, sp_dev0, 0.99, now)
-    assert bot._ladder_reduce_due(p, sp_dev0, 1.0, now)
-    assert not bot._ladder_reduce_due(p, sp_dev5, 2.99, now)
-    # net>=3 bypasses deviation condition
-    assert bot._ladder_reduce_due(p, sp_dev5, 3.0, now)
-    # after one reduction next tier is 2: net 1.x does not reduce again
-    p["ladder_reduce_count"] = 1
-    assert bot._ladder_next_net_tier(p) == 2.0
-    assert not bot._ladder_reduce_due(p, sp_dev0, 1.99, now)
-    assert bot._ladder_reduce_due(p, sp_dev0, 2.0, now)
-    # tiers progress to top tier 3 and cap there (no 4bp tier)
-    for count, tier in [(2, 3.0), (3, 3.0)]:
-        p["ladder_reduce_count"] = count
-        assert bot._ladder_next_net_tier(p) == tier
-    # last tranche ($150 left after one reduce of $300): no partial
-    # reduce, whole-close target is next tier 2bp, not 1bp again
-    p["ladder_reduce_count"] = 1
-    p["qty"] = 150.0 / 140.0
-    assert not bot._ladder_reduce_due(p, sp_dev0, 5.0, now)
-    assert bot._exit_target_net_bps(p) == 2.0
-    # unreduced $100 old pair clears at 1bp; MU unchanged 6bp
-    p["ladder_reduce_count"] = 0
-    p["qty"] = 100.0 / 140.0
-    assert bot._exit_target_net_bps(p) == 1.0
-    assert bot._exit_target_net_bps({"symbol": "MU"}) == 6.0
-    assert not bot._ladder_reduce_due(
-        dict(p, symbol="MU", qty=300.0 / 140.0), sp_dev0, 9.0, now)
-    # tick: remaining tranche at net 1.5 does NOT whole-close;
-    # at net 2.0 with dev regressed it does
-    bot.io_books["NVDA"] = book(139.99, 140.01)
-    bot.lt_books["NVDA"] = book(140.0, 140.02)
-    p.update(qty=150.0 / 140.0, ladder_reduce_count=1)
-    closes = []
-    async def fake_start_close(pp, reason, taker=False):
-        closes.append(reason)
-    bot.start_close = fake_start_close
-    bot.unrealized_bps = lambda pp: 1.5
-    asyncio.run(bot.tick_position(p, now))
-    assert closes == []
-    bot.unrealized_bps = lambda pp: 2.0
-    asyncio.run(bot.tick_position(p, now))
-    assert len(closes) == 1 and "target net 2.00bp" in closes[0]
-    # net>=3 clears ALL remaining even on an unreduced $300 pair
-    # (no $150 staged reduce first) and regardless of deviation
-    closes.clear()
-    p.update(qty=300.0 / 140.0, ladder_reduce_count=0)
-    bot.unrealized_bps = lambda pp: 3.0
-    asyncio.run(bot.tick_position(p, now))
-    assert len(closes) == 1 and "net_tier_top_clear" in closes[0]

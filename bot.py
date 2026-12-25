@@ -9,7 +9,7 @@ placed; once io fills we always hedge on Lighter and never unwind the io leg
 Safety defaults: config enabled=false / dry_run=true -> sampling only, no orders.
 No Telegram. Journal JSONL + log file only.
 """
-import argparse, asyncio, hashlib, json, logging, math, os, sys, time
+import argparse, asyncio, hashlib, json, logging, math, os, statistics, sys, time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -195,7 +195,7 @@ def locked_spreads(io: Book, lt: Book, notional):
 
 
 def plan_crossable(io: Book, lt: Book, direction, qty, min_edge_bps,
-                   slippage_bps=1.5):
+                   slippage_bps=1.5, io_slippage_bps=None):
     """Dual-taker depth plan (entropy-arb style, 2026-12-19).
 
     Walk both books level by level; a slice only counts while its
@@ -203,8 +203,12 @@ def plan_crossable(io: Book, lt: Book, direction, qty, min_edge_bps,
     buy_io: buy io asks / sell Lighter bids, edge=(lt_bid/io_ask-1).
     sell_io: sell io bids / buy Lighter asks, edge=(io_bid/lt_ask-1).
     Returns plan dict capped at crossable qty, with IOC limit prices
-    at the deepest planned level widened by slippage_bps only
-    (1-2bp, never entropy-arb's 50bp), or None if nothing crosses."""
+    at the deepest planned level widened by slippage_bps (Lighter
+    leg) and io_slippage_bps (io leg; None = same as slippage_bps).
+    2026-12-24 user: io leg market-equivalent wide bound (50bp,
+    HL has no true market order, wide IOC fills at best touch),
+    Lighter bound unchanged. Depth/marginal-edge gating still uses
+    book levels, only the io limit widens. None if nothing crosses."""
     if direction == "buy_io":
         io_levels, lt_levels = list(io.asks), list(lt.bids)
     else:
@@ -248,12 +252,14 @@ def plan_crossable(io: Book, lt: Book, direction, qty, min_edge_bps,
     if planned <= 0:
         return None
     slip = slippage_bps / 1e4
+    io_slip = (slippage_bps if io_slippage_bps is None
+               else io_slippage_bps) / 1e4
     if direction == "buy_io":      # buy io (max px), sell LT (min px)
-        io_limit = io_deep * (1 + slip)
+        io_limit = io_deep * (1 + io_slip)
         lt_limit = lt_deep * (1 - slip)
         avg_edge = ((lt_cost / planned) / (io_cost / planned) - 1) * 1e4
     else:                          # sell io (min px), buy LT (max px)
-        io_limit = io_deep * (1 - slip)
+        io_limit = io_deep * (1 - io_slip)
         lt_limit = lt_deep * (1 + slip)
         avg_edge = ((io_cost / planned) / (lt_cost / planned) - 1) * 1e4
     return {"qty": planned, "io_vwap": io_cost / planned,
@@ -308,7 +314,108 @@ class Series:
     def count(self): return len(self.data)
 
 
-def entry_decision(symbol, cfg_sym, spreads, basis_series, rt_series, now, cfg):
+# Basis-series persistence (2026-12-23, user: restart must resume the
+# previous data instead of re-warming 30min). The 1s basis series used
+# to live only in memory (the old v2_samples preload source stopped
+# 2026-12-21), so every restart reset the 4h mean and blocked new
+# opens for basis_warmup_min_span_s. Now the bot snapshots the series
+# to basis_series.json every BASIS_PERSIST_INTERVAL_S (atomic replace,
+# ~1.2MB, ~40ms) and reloads it on startup. A snapshot whose newest
+# point is older than BASIS_PERSIST_MAX_AGE_S is NOT trusted (long
+# downtime -> honest warmup, the mean would miss the recent segment).
+BASIS_SERIES_FILE = "basis_series.json"
+BASIS_PERSIST_INTERVAL_S = 60.0
+BASIS_PERSIST_MAX_AGE_S = 1800.0
+
+
+def dump_basis_series(path, series_by_symbol, now, window_s):
+    data = {"saved_at": now, "series": {
+        s: [[round(t, 3), round(v, 4)] for t, v in ser.data
+            if t >= now - window_s]
+        for s, ser in series_by_symbol.items()}}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def load_basis_series(path, series_by_symbol, now, window_s,
+                      max_age_s=BASIS_PERSIST_MAX_AGE_S):
+    """Load a snapshot into existing Series objects. Returns
+    {symbol: points_added}. Corrupt/missing/stale -> {} or per-symbol
+    skip, never raises: warmup is the fallback, not a crash."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        raw = data.get("series") or {}
+    except Exception:
+        return {}
+    counts = {}
+    for s, ser in series_by_symbol.items():
+        try:
+            pts = sorted((float(t), float(v)) for t, v in raw.get(s, [])
+                         if now - window_s <= float(t) <= now + 5)
+        except Exception:
+            continue
+        if not pts or now - pts[-1][0] > max_age_s:
+            continue
+        last = ser.data[-1][0] if ser.data else None
+        n = 0
+        for t, v in pts:
+            if last is not None and t <= last:
+                continue
+            ser.add(t, v)
+            last = t
+            n += 1
+        if n:
+            counts[s] = n
+    return counts
+
+
+def deviation_ema_tau_s(cfg):
+    """EMA tau (seconds) for deviation smoothing, or None if off.
+    v6.36 2026-12-25 user restored EMA (tau=10s) + raw gate:
+    dev = EMA of raw deviation, thresholds scaled x0.4 (entry
+    NVDA1.6-2.8/SNDK2.0-3.2/ANTH2.4-3.6, exit 1.6-0.8/2.0-1.2/
+    2.4-1.6); opens/adds also require raw >= NVDA4/SNDK5/ANTH6."""
+    tau = (cfg or {}).get("deviation_ema_tau_s")
+    try:
+        tau = float(tau) if tau is not None else None
+    except (TypeError, ValueError):
+        return None
+    return tau if tau and tau > 0 else None
+
+
+def ema_deviation_update(prev, dev, tau, dt_s=1.0):
+    """One EMA step. alpha=1/tau per 1s sample (matches the 1s
+    backtest exactly at dt=1); dt capped at 5s so a stale-book gap
+    cannot snap the EMA onto a single needle print."""
+    if prev is None or not tau:
+        return dev
+    dt = min(max(float(dt_s), 0.0), 5.0)
+    alpha = 1.0 - (1.0 - 1.0 / tau) ** dt
+    return prev + alpha * (dev - prev)
+
+
+def seed_deviation_ema(series, mean, tau, now, lookback_s=300.0):
+    """Seed EMA by replaying recent basis samples vs current 4h mean
+    (mean drift over 300s is negligible), so a restart with the
+    persisted series does not re-seed on a needle. None if no
+    recent samples."""
+    if mean is None or not tau:
+        return None, None
+    ema = None; last_t = None
+    for t, v in series.data:
+        if t < now - lookback_s:
+            continue
+        dt = 1.0 if last_t is None else t - last_t
+        ema = ema_deviation_update(ema, v - mean, tau, dt)
+        last_t = t
+    return ema, last_t
+
+
+def entry_decision(symbol, cfg_sym, spreads, basis_series, rt_series, now, cfg,
+                   ema_dev_bps=None):
     """v2 (2026-12-18 redesign, Arcus-style basis mean reversion).
 
     Open only when BOTH hold:
@@ -338,7 +445,15 @@ def entry_decision(symbol, cfg_sym, spreads, basis_series, rt_series, now, cfg):
     mean = basis_series.mean(now, cfg["basis_mean_window_s"])
     if mean is None:
         return None, "basis_warmup"
-    dev = spreads["basis_bps"] - mean
+    dev_raw = spreads["basis_bps"] - mean
+    # EMA-smoothed deviation drives direction/threshold/target when
+    # enabled and the caller supplies the stateful EMA (Bot updates
+    # it on the 1s series cadence). Raw dev kept for stop-add /
+    # journal. ema_dev_bps=None (direct/unit callers, pre-first
+    # sample) falls back to raw; live entry is basis-warmup gated
+    # long before the EMA could still be unset.
+    dev = ema_dev_bps if (deviation_ema_tau_s(cfg)
+                          and ema_dev_bps is not None) else dev_raw
     # buy_io (long io / short LT) profits when basis falls back: need
     # basis above mean. sell_io mirror.
     if dev >= dev_min:
@@ -347,6 +462,18 @@ def entry_decision(symbol, cfg_sym, spreads, basis_series, rt_series, now, cfg):
         direction = "sell_io"
     else:
         return None, f"basis dev {dev:+.2f} < {dev_min}"
+    # Raw-deviation gate (2026-12-25 user): EMA lag let entries in
+    # after raw deviation had already regressed (NVDA raw 1.5bp vs
+    # nominal 4bp threshold). Opens/adds require BOTH EMA over its
+    # threshold AND raw deviation same-direction >= raw min
+    # (NVDA4/SNDK5/ANTH6). Reduces/exits do not pass through here.
+    raw_min = cfg_sym.get("raw_deviation_min_bps",
+                          cfg.get("raw_deviation_min_bps"))
+    if raw_min is not None:
+        raw_signed = dev_raw if direction == "buy_io" else -dev_raw
+        if raw_signed < float(raw_min):
+            return None, (f"raw dev {raw_signed:+.2f} < {raw_min} "
+                          f"(ema {dev:+.2f})")
     # Volatility regime gate: if basis ranged >max in last 5min, fills
     # are adversely selected regardless of quoted spread (2026-12-18
     # 22:40 NVDA quoted net +10.65bp at close, realized -11.2bp).
@@ -359,6 +486,7 @@ def entry_decision(symbol, cfg_sym, spreads, basis_series, rt_series, now, cfg):
     info["basis_bps"] = spreads["basis_bps"]
     info["basis_mean_bps"] = mean
     info["basis_deviation_bps"] = dev
+    info["basis_deviation_raw_bps"] = dev_raw
     if info["entry"] < entry_min:
         return None, f"entry_locked {info['entry']:.2f} < {entry_min}"
     # 1-minute mean of entry_locked (anti single-tick spike);
@@ -439,8 +567,10 @@ def trade_enabled(cfg, symbol):
     """Symbols with trade_enabled=false keep books/sampling/reconcile
     and protection gates, but never open new pairs (2026-12-19:
     MU/SNDK fill rates 4.5%/0%, only NVDA trades)."""
-    return bool((cfg.get("symbols", {}).get(symbol) or {})
-                .get("trade_enabled", True))
+    # Unknown/removed symbols (e.g. MU removed 2026-12-24) must never
+    # trade: default False, not True.
+    sym_cfg = (cfg.get("symbols", {}) or {}).get(symbol)
+    return bool(sym_cfg and sym_cfg.get("trade_enabled", True))
 
 
 def pair_slots(pair):
@@ -471,6 +601,8 @@ def ladder_tier_count(pairs, symbol, direction):
 def pair_exposure_usd(pair, cfg):
     px = pair.get("io_px") or pair.get("lt_entry_px")
     if px and pair.get("qty"):
+        if (cfg.get("target_formula") or {}).get("enabled"):
+            return pair["qty"] * px
         return min(pair["qty"] * px, cfg.get("notional_usd", 100.0)
                    * pair_slots(pair))
     return cfg.get("notional_usd", 100.0) * pair_slots(pair)
@@ -478,6 +610,465 @@ def pair_exposure_usd(pair, cfg):
 
 def total_exposure_usd(pairs, cfg):
     return sum(pair_exposure_usd(q, cfg) for q in pairs.values())
+
+
+def target_formula(cfg):
+    tf = cfg.get("target_formula") or {}
+    return tf if tf.get("enabled") else None
+
+
+def target_entry_usd(cfg, dev_abs, symbol=None):
+    """Sliding entry target: per-symbol deviation range maps to
+    usd_min..usd_max per leg, linear between, capped above range;
+    below range no target (0). Falls back to global dev range."""
+    tf = target_formula(cfg)
+    if not tf:
+        return None
+    per = (tf.get("per_symbol") or {}).get(symbol) or {}
+    d0 = float(per.get("dev_min_bps", tf["dev_min_bps"]))
+    d1 = float(per.get("dev_max_bps", tf["dev_max_bps"]))
+    u0 = float(per.get("usd_min", tf["usd_min"]))
+    u1 = float(per.get("usd_max", tf["usd_max"]))
+    if dev_abs < d0:
+        return 0.0
+    if dev_abs >= d1:
+        return u1
+    return u0 + (u1 - u0) * (dev_abs - d0) / (d1 - d0)
+
+
+def target_exit_usd(cfg, dev_signed, symbol=None):
+    """Sliding exit cap (2026-12-25 user approved, raw NVDA4-2/
+    SNDK5-3/ANTH6-4, EMAx0.4): held position target falls linearly
+    usd_max->0 as signed deviation drops exit_dev_full_bps ->
+    exit_dev_floor_bps; at/above full no reduction, at/below floor
+    clear. Reduce-only: adds still governed by target_entry_usd, so
+    between the entry and exit curves the position just holds
+    (e.g. NVDA raw dev 3.9 -> target $1900, 3.0 -> $1000).
+    No exit range configured -> None (caller keeps old behaviour)."""
+    tf = target_formula(cfg)
+    if not tf:
+        return None
+    per = (tf.get("per_symbol") or {}).get(symbol) or {}
+    floor = per.get("exit_dev_floor_bps", tf.get("exit_dev_floor_bps"))
+    full = per.get("exit_dev_full_bps", tf.get("exit_dev_full_bps"))
+    if floor is None or full is None:
+        return None
+    floor, full = float(floor), float(full)
+    u1 = float(per.get("usd_max", tf["usd_max"]))
+    if dev_signed <= floor:
+        return 0.0
+    if dev_signed >= full:
+        return u1
+    return u1 * (dev_signed - floor) / (full - floor)
+
+
+def symbol_dev_min_bps(cfg, symbol):
+    tf = target_formula(cfg) or {}
+    per = (tf.get("per_symbol") or {}).get(symbol) or {}
+    return float(per.get("dev_min_bps", tf.get("dev_min_bps", 3.0)))
+
+
+def concentration_ok(cfg, pairs, symbol, dev_abs):
+    """Single-symbol priority (2026-12-23 user): while another
+    symbol holds a position, a new symbol may only open when its
+    deviation exceeds its own threshold + extra bp. Adding to a
+    symbol already held is unrestricted."""
+    tf = target_formula(cfg)
+    if not tf:
+        return True
+    extra = tf.get("concentration_extra_bps")
+    if extra is None:
+        return True
+    active = ("maker", "opening", "position", "closing")
+    held = {q["symbol"] for q in pairs.values()
+            if q["state"] in active}
+    if symbol in held or not held:
+        return True
+    return dev_abs > symbol_dev_min_bps(cfg, symbol) + float(extra)
+
+
+def first_entry_gate_cfg(cfg):
+    gate = cfg.get("first_entry_gate") or {}
+    return gate if gate.get("enabled") else None
+
+
+def offset_history_from_journal(rows, symbols, window=20):
+    """Seed offset history from prior attempts. Sent attempts are
+    dual_open_start (offset=|entry dev|-plan_avg_edge); blocked
+    first entries persist as first_entry_gate_blocked with the
+    offset recorded explicitly. Keep recent `window` per
+    symbol/direction."""
+    hist = {(s, d): [] for s in symbols
+            for d in ("buy_io", "sell_io")}
+    for r in rows or []:
+        key = (r.get("symbol"), r.get("direction"))
+        if key not in hist:
+            continue
+        offset = None
+        if r.get("event") == "dual_open_start" and \
+                r.get("entry_dev_signed_bps") is not None and \
+                r.get("plan_avg_edge_bps") is not None:
+            offset = abs(float(r["entry_dev_signed_bps"])) - \
+                float(r["plan_avg_edge_bps"])
+        elif r.get("event") == "first_entry_gate_blocked" and \
+                r.get("offset_bps") is not None:
+            offset = float(r["offset_bps"])
+        if offset is None or not math.isfinite(offset):
+            continue
+        hist[key].append(offset)
+        del hist[key][:-int(window)]
+    return hist
+
+
+def first_entry_gate_decision(cfg, pairs, symbol, plan_margin_bps,
+                              offset_values):
+    """First-entry quality gate (2026-12-25 user approved):
+    flat symbol/new round only. Require plan margin >=3.5bp and
+    eff=plan margin+offset_roll >= symbol threshold (NVDA4/SNDK5,
+    +concentration extra when another symbol is held).
+    offset_roll is median of recent same-symbol/direction attempt
+    offsets; sample<min_samples records only (no eff gate), but
+    the 3.5bp plan-margin gate still applies. Adds (any active
+    same-symbol pair) are exempt and keep margin2.5 depth plan."""
+    gate = first_entry_gate_cfg(cfg)
+    active = ("maker", "opening", "position", "closing")
+    first = not any(q["symbol"] == symbol and q["state"] in active
+                    for q in pairs.values())
+    other_held = any(q["symbol"] != symbol and q["state"] in active
+                     for q in pairs.values())
+    threshold = symbol_dev_min_bps(cfg, symbol)
+    if other_held:
+        threshold += float((target_formula(cfg) or {}).get(
+            "concentration_extra_bps", 0.0) or 0.0)
+    values = [float(v) for v in (offset_values or [])
+              if v is not None and math.isfinite(float(v))]
+    if gate:
+        values = values[-int(gate.get("offset_window", 20)):]
+    offset_roll = statistics.median(values) if values else None
+    eff = (None if offset_roll is None
+           else float(plan_margin_bps) + offset_roll)
+    result = {
+        "allowed": True, "first": first, "other_held": other_held,
+        "threshold_bps": threshold, "plan_margin_bps":
+        float(plan_margin_bps), "offset_roll_bps": offset_roll,
+        "eff_bps": eff, "sample": len(values), "reasons": [],
+    }
+    if not gate or not first:
+        return result
+    margin_min = float(gate.get("plan_margin_min_bps", 3.5))
+    result["plan_margin_min_bps"] = margin_min
+    if float(plan_margin_bps) < margin_min - 1e-9:
+        result["reasons"].append(
+            f"plan_margin {plan_margin_bps:.2f} < {margin_min:.2f}")
+    min_samples = int(gate.get("offset_min_samples", 5))
+    result["offset_min_samples"] = min_samples
+    if len(values) >= min_samples and eff is not None and \
+            eff < threshold - 1e-9:
+        result["reasons"].append(
+            f"eff {eff:.2f} < {threshold:.2f}")
+    result["allowed"] = not result["reasons"]
+    return result
+
+
+def target_order_usd(cfg, pairs, symbol, direction, dev_abs):
+    """Order size = target - current same-symbol same-direction
+    exposure, capped by single-order cap and remaining total cap.
+    Below min order -> 0 (skip)."""
+    tf = target_formula(cfg)
+    if not tf:
+        return None
+    target = target_entry_usd(cfg, dev_abs, symbol)
+    current = sum(pair_exposure_usd(q, cfg) for q in pairs.values()
+                  if q["symbol"] == symbol
+                  and q.get("direction") == direction
+                  and q["state"] in ("maker", "opening", "position",
+                                     "closing"))
+    room = float(tf.get("max_exposure_usd", 1500.0)) \
+        - total_exposure_usd(pairs, cfg)
+    sym_room = float(tf.get("per_symbol_max_exposure_usd",
+                            tf.get("max_exposure_usd", 1500.0))) \
+        - sum(pair_exposure_usd(q, cfg) for q in pairs.values()
+              if q["symbol"] == symbol
+              and q["state"] in ("maker", "opening", "position",
+                                 "closing"))
+    order = min(target - current,
+                float(tf.get("max_order_usd", 300.0)), room, sym_room)
+    if order < float(tf.get("min_order_usd", 100.0)) - 1e-9:
+        return 0.0
+    return order
+
+
+def target_position_cfg(cfg):
+    tp = cfg.get("target_position") or {}
+    return tp if tp.get("enabled") else None
+
+
+def net_exposure_usd(pairs, cfg, symbol, direction=None):
+    return sum(pair_exposure_usd(q, cfg) for q in pairs.values()
+               if q["symbol"] == symbol
+               and (direction is None or q.get("direction") == direction)
+               and q["state"] in ("maker", "opening", "position",
+                                  "closing"))
+
+
+def target_reduce_net_gate_ok(cfg, net_bps, signed_dev_bps,
+                              forced=False):
+    """Exit net-profit gate (2026-12-25 user approved): a normal
+    target-position reduce/clear only fires when the batch's
+    executable net >= exit_min_net_bps (0.5bp). net_bps is
+    Bot.unrealized_bps: realized entry lock + executable exit
+    (cross both books) - round-trip taker fees
+    2*(io_taker 0.9 + Lighter 0) = 1.8bp, i.e. fee-inclusive.
+    Below the gate the position just holds (a false signal may
+    stay stuck for hours; user accepted). Opposite-sign deviation
+    alone does NOT bypass: it only changes the exit target to 0
+    once this same net gate is met (see
+    opposite_deviation_net_clear); below the gate it holds. Only
+    bad-lock forced exit and dividend forced close bypass
+    (forced=True; those also fire via tick_position).
+    signed_dev_bps is retained for call-site/logging compatibility."""
+    tp = target_position_cfg(cfg) or {}
+    min_net = tp.get("exit_min_net_bps")
+    if min_net is None or forced:
+        return True
+    return net_bps is not None and net_bps >= float(min_net)
+
+
+def target_net_exit_usd(cfg, peak_usd, net_bps):
+    """Net-profit sliding exit target (2026-12-25 user approved
+    entry $400 start, net 0.5-3bp reduce): remain fraction of the
+    round peak exposure falls linearly 100% at net=start (0.5bp)
+    to 0 at net=full (3.0bp); net<start remain=peak (no reduce).
+    net_bps fee-inclusive (unrealized_bps, -1.8bp round-trip).
+    No range configured -> None."""
+    tp = target_position_cfg(cfg) or {}
+    start = tp.get("exit_net_start_bps")
+    full = tp.get("exit_net_full_bps")
+    if start is None or full is None or net_bps is None:
+        return None
+    start, full = float(start), float(full)
+    if net_bps < start:
+        return float(peak_usd)
+    if net_bps >= full:
+        return 0.0
+    return float(peak_usd) * (full - net_bps) / (full - start)
+
+
+def opposite_deviation_net_clear(cfg, signed_dev_bps, net_bps):
+    """Opposite-deviation profit clear (2026-12-25 user approved):
+    signed_dev_bps is deviation in the round's entry direction, so
+    <0 means it has flipped opposite. Then fee-inclusive net >=
+    opposite_deviation_clear_net_bps (0.5bp) targets 0 for a full
+    clear (still sent in <=$400 pieces on the 5s reduce cooldown);
+    net below that or unknown holds. Zero deviation is not
+    opposite. This never bypasses the net gate."""
+    tp = target_position_cfg(cfg) or {}
+    clear_net = tp.get("opposite_deviation_clear_net_bps")
+    if clear_net is None:
+        clear_net = tp.get("exit_min_net_bps", 0.5)
+    return (signed_dev_bps is not None and signed_dev_bps < 0
+            and net_bps is not None
+            and net_bps >= float(clear_net))
+
+
+def target_rebalance_usd(cfg, current_usd, target_usd):
+    """Signed rebalance: diff>min -> trade capped at max_order;
+    target 0 always clears a remaining tail <=max_order so a
+    <=$50 remainder cannot get stuck."""
+    tp = target_position_cfg(cfg) or {}
+    min_usd = float(tp.get("rebalance_min_usd", 50.0))
+    max_usd = float(tp.get("max_order_usd", 150.0))
+    diff = float(target_usd) - float(current_usd)
+    if diff > min_usd:
+        return min(diff, max_usd)
+    if diff < -min_usd:
+        return max(diff, -max_usd)
+    if target_usd <= 0 and 0 < current_usd <= max_usd:
+        return -float(current_usd)
+    return 0.0
+
+
+def round_stats_from_journal(rows, symbol, end_ts=None):
+    """Round = flat->flat for one symbol, from rows after the last
+    round_closed(symbol)/loss_limit_reset. Volume = both legs'
+    fills; pnl = ladder_reduce+pair_closed net (io fees in,
+    funding unknown); rejects = io no-fill aborts."""
+    start = 0
+    for i, r in enumerate(rows):
+        if r.get("event") == "loss_limit_reset" or (
+                r.get("event") == "round_closed"
+                and r.get("symbol") == symbol):
+            start = i + 1
+    vol = pnl = peak = cur = 0.0
+    rebalances = rejects = 0
+    first_ts = None
+    for r in rows[start:]:
+        if r.get("symbol") != symbol:
+            continue
+        ev = r.get("event")
+        if ev in ("position_open", "position_open_partial"):
+            rebalances += 1
+            first_ts = first_ts or r.get("ts")
+            cur += abs(float(r.get("qty") or 0)) * float(
+                r.get("io_px") or 0)
+            peak = max(peak, cur)
+        elif ev == "ladder_reduce":
+            rebalances += 1
+            pnl += float(r.get("net_pnl_usd") or 0)
+            cur = max(0.0, cur - abs(float(r.get("qty") or 0)) * float(
+                r.get("io_px") or 0))
+        elif ev == "pair_closed":
+            rebalances += 1
+            pnl += float(r.get("net_pnl_usd") or 0)
+            cur = 0.0
+        elif ev in ("io_fill", "io_close_fill"):
+            vol += abs(float(r.get("qty") or 0)) * float(
+                r.get("px") or 0)
+        elif ev == "lighter_hedge":
+            vol += abs(float(r.get("filled_quote") or 0))
+        elif ev in ("dual_open_no_fill",
+                    "dual_close_aborted_io_no_fill"):
+            rejects += 1
+    dur = None
+    if first_ts and end_ts:
+        try:
+            dur = (datetime.fromisoformat(end_ts)
+                   - datetime.fromisoformat(first_ts)).total_seconds()
+        except Exception:
+            dur = None
+    return {"volume_usd": round(vol, 2), "net_pnl_usd": round(pnl, 6),
+            "rebalances": rebalances, "rejects": rejects,
+            "peak_exposure_usd": round(peak, 2),
+            "duration_s": dur, "start_ts": first_ts}
+
+
+def pair_peak_qty(pair):
+    """Original entry qty from entry-side io fills (survives staged
+    reductions and journal recovery); falls back to current qty."""
+    entry_sign = 1 if pair.get("direction") == "buy_io" else -1
+    peak = sum(abs(q) for q, _ in pair.get("io_fills") or []
+               if (q > 0) == (entry_sign > 0))
+    return max(peak, float(pair.get("qty") or 0.0))
+
+
+def exit_dev_params(cfg, symbol):
+    """Per-symbol deviation-regression exit (NVDA/ANTH only; SNDK
+    keeps net sliding exit). Relative to ENTRY signed deviation
+    (2026-12-24 user: absolute regression to 2/1bp is too much,
+    then approved 4 batches): every 1bp drop reduces 25% of peak
+    (drop1 remain75%, drop2 50%, drop3 25%, drop>=4 clear).
+    Returns (drop_step_bps, drop_full_bps, min_net_bps,
+    legacy_start_bps, legacy_full_bps, reduce_frac_per_step)
+    or None. Legacy = pairs opened before entry deviation was
+    recorded (no entry_dev_signed_bps in journal): they keep the
+    previous absolute start/full exit so they cannot get stuck."""
+    tf = target_formula(cfg)
+    if not tf:
+        return None
+    per = (tf.get("per_symbol") or {}).get(symbol) or {}
+    if per.get("exit_dev_drop_step_bps") is None:
+        return None
+    return (float(per["exit_dev_drop_step_bps"]),
+            float(per.get("exit_dev_drop_full_bps", 4.0)),
+            float(per.get("exit_min_net_bps", 1.0)),
+            float(per.get("exit_dev_legacy_start_bps", 2.0)),
+            float(per.get("exit_dev_legacy_full_bps", 1.0)),
+            float(per.get("exit_dev_reduce_frac_per_step", 0.25)))
+
+
+def exit_dev_full_reached(cfg, pair, dev_signed_bps):
+    """True when deviation exit should clear the whole pair:
+    entry-relative drop >= drop_full, or legacy absolute dev
+    <= legacy_full for pairs without a recorded entry deviation."""
+    ed = exit_dev_params(cfg, pair.get("symbol"))
+    if ed is None or dev_signed_bps is None:
+        return False
+    entry_dev = pair.get("entry_dev_signed_bps")
+    if entry_dev is not None:
+        return float(entry_dev) - dev_signed_bps >= ed[1]
+    return dev_signed_bps <= ed[4]
+
+
+def exit_ladder_params(cfg, symbol):
+    """Per-symbol net-tier ladder exit (SNDK only, 2026-12-24 user:
+    back to yesterday's ladder): net reaching tier1 reduces one
+    $150 tranche, tier2 the next, net>=top tier clears all
+    remaining. Staged reductions (net<top) additionally require
+    signed deviation regressed to <=dev_max_bps; top-tier clear
+    bypasses the deviation condition (yesterday's behavior).
+    Returns (tiers_bps list, reduce_usd, dev_max_bps) or None."""
+    tf = target_formula(cfg)
+    if not tf:
+        return None
+    per = (tf.get("per_symbol") or {}).get(symbol) or {}
+    tiers = per.get("exit_ladder_net_tiers_bps")
+    if not tiers:
+        return None
+    return ([float(t) for t in tiers],
+            float(per.get("exit_ladder_reduce_usd", 150.0)),
+            float(per.get("exit_ladder_dev_max_bps", 1.0)))
+
+
+def target_exit_remain_qty(cfg, pair, net_bps, dev_signed_bps=None):
+    """Sliding exit: default net<=2bp remain=peak, net3 remain=50%,
+    net>=4 remain=0. NVDA/ANTH (exit_dev_* configured): deviation
+    regression relative to entry signed deviation instead, in
+    4 batches: drop <1bp remain=peak, drop1 remain=75%, drop2
+    50%, drop3 25%, drop>=4 remain=0 (stepwise, not linear);
+    legacy pairs
+    without recorded entry deviation keep absolute dev>=2 peak /
+    1.5 half / <=1 zero linear. Caller must additionally gate on
+    net>=exit_min_net_bps before sending."""
+    tf = target_formula(cfg)
+    if not tf or net_bps is None:
+        return None
+    peak = pair_peak_qty(pair)
+    ed = exit_dev_params(cfg, pair.get("symbol"))
+    if ed is not None:
+        if dev_signed_bps is None:
+            return None
+        drop_step, drop_full, _, legacy_start, legacy_full, frac = ed
+        entry_dev = pair.get("entry_dev_signed_bps")
+        if entry_dev is not None:
+            drop = float(entry_dev) - dev_signed_bps
+            if drop < drop_step:
+                return peak
+            if drop >= drop_full:
+                return 0.0
+            steps = int(drop // drop_step)
+            return peak * max(0.0, 1.0 - frac * steps)
+        if dev_signed_bps >= legacy_start:
+            return peak
+        if dev_signed_bps <= legacy_full:
+            return 0.0
+        return peak * (dev_signed_bps - legacy_full) / \
+            (legacy_start - legacy_full)
+    n0, n1 = float(tf["exit_net_start_bps"]), float(tf["exit_net_full_bps"])
+    if net_bps <= n0:
+        return peak
+    if net_bps >= n1:
+        return 0.0
+    return peak * (n1 - net_bps) / (n1 - n0)
+
+
+def sliding_slip_bps(cfg, kind, edge_bps):
+    """io slippage bound (2026-12-24 user corrected): OPEN fixed
+    1.5bp, never widened. CLOSE sliding by current net, always
+    <= net-1 so slippage cannot eat the profit: net2->1bp,
+    net3->2bp, net>=6->4bp cap, linear between (2-3 slope1,
+    3-6 slope 2/3). Net<2 (bad-entry/forced/dividend exits,
+    no profit to protect) keeps fixed 3bp so the exit can
+    execute. Lighter leg bound unchanged (open1.5/close3)."""
+    ss = cfg.get("sliding_slippage") or {}
+    if kind == "open":
+        return float(ss.get("open_fixed_bps", 1.5))
+    if edge_bps is None or edge_bps < 2.0:
+        return float(ss.get("close_forced_bps", 3.0))
+    if edge_bps <= 3.0:
+        return edge_bps - 1.0
+    if edge_bps >= 6.0:
+        return float(ss.get("close_cap_bps", 4.0))
+    return 2.0 + (edge_bps - 3.0) * 2.0 / 3.0
 
 
 def ratio_scale(cfg, symbol):
@@ -491,7 +1082,13 @@ def can_open_symbol(cfg, pairs, symbol):
     max_exposure_usd ($1500/leg) instead of the old 8-pair cap.
     At most one resting maker and no closing pair per symbol."""
     lad = cfg.get("ladder") or {}
-    if lad.get("enabled"):
+    tf = target_formula(cfg)
+    if tf:
+        if total_exposure_usd(pairs, cfg) \
+                + float(tf.get("min_order_usd", 100.0)) \
+                > float(tf.get("max_exposure_usd", 1500.0)) + 1e-9:
+            return False
+    elif lad.get("enabled"):
         max_tiers = (lad.get("max_tiers_per_symbol") or {}).get(
             symbol, cfg.get("max_pairs_per_symbol", 4))
         if pairs_slots(pairs, symbol) >= max_tiers:
@@ -694,7 +1291,12 @@ class Journal:
                 r = json.loads(line)
             except Exception:
                 continue
-            if r.get("event") in ("pair_closed", "ladder_reduce") and r.get("net_pnl_usd") is not None:
+            if r.get("event") == "loss_limit_reset":
+                # User-approved epoch reset (2026-12-24): loss-limit
+                # counting restarts here; earlier rows stay in the
+                # journal untouched for audit.
+                total, today = 0.0, 0.0
+            elif r.get("event") in ("pair_closed", "ladder_reduce") and r.get("net_pnl_usd") is not None:
                 total += r["net_pnl_usd"]
                 if r["ts"].startswith(today_str):
                     today += r["net_pnl_usd"]
@@ -721,6 +1323,13 @@ def stale_halt_due(stale_since, now, persist_s=30.0):
     """Transient stale books (event loop briefly blocked by a hedge call)
     must not latch HALT forever; only halt if stale persists."""
     return stale_since is not None and now - stale_since > persist_s
+
+
+def majority_stale(stale_symbols, symbols):
+    """Feed-wide stale means a strict majority of configured symbols.
+    With NVDA/SNDK only (ANTH removed 2026-12-25), one stale symbol
+    pauses only itself; both stale is the global majority."""
+    return len(stale_symbols) * 2 > len(symbols)
 
 
 class BasisJumpDetector:
@@ -781,6 +1390,55 @@ class BasisJumpDetector:
             self.accepted = True
             return (old, new)
         return None
+
+
+class SpikeBreaker:
+    """Per-symbol deviation spike circuit breaker (2026-12-24 user).
+
+    Deviation = basis_bps - 4h mean, the same number entry/exit use.
+    Trigger when |dev| > dev_abs_max_bps OR dev moved > jump_bps
+    within the last jump_window_s (vs any sample in that window):
+    normal opens/closes/reduces for the symbol pause pause_s, and a
+    fresh spike during the pause renews it. Forced paths (naked-leg
+    rescue hedging, bad-lock exit, dividend close) are NOT gated by
+    the caller. Born from 2026-12-24 15:49 ANTH: dev printed
+    -109 -> -52bp inside a second, the close filled into the spike
+    and the Lighter hedge leg repriced ~40bp away (-$1.071).
+    Thresholds deliberately loose (12/20bp, 15s) so normal 3-9bp
+    deviation signals are untouched; only needle prints trip it.
+    feed() returns a reason string on trigger, else None."""
+
+    def __init__(self, jump_bps=12.0, jump_window_s=1.0,
+                 dev_abs_max_bps=20.0, pause_s=15.0):
+        self.jump_bps = float(jump_bps)
+        self.jump_window_s = float(jump_window_s)
+        self.dev_abs_max_bps = float(dev_abs_max_bps)
+        self.pause_s = float(pause_s)
+        self.samples = deque()  # (ts, dev) inside jump window
+        self.paused_until = 0.0
+        self.last_dev = None
+
+    def feed(self, dev, now):
+        self.last_dev = dev
+        while self.samples and self.samples[0][0] < now - self.jump_window_s:
+            self.samples.popleft()
+        jump = max((abs(dev - v) for _, v in self.samples), default=0.0)
+        self.samples.append((now, dev))
+        reason = None
+        if abs(dev) > self.dev_abs_max_bps:
+            reason = f"dev_abs {dev:+.1f}bp > {self.dev_abs_max_bps:g}bp"
+        elif jump > self.jump_bps:
+            reason = (f"dev_jump {jump:.1f}bp/{self.jump_window_s:g}s "
+                      f"> {self.jump_bps:g}bp dev {dev:+.1f}bp")
+        if reason is not None:
+            self.paused_until = max(self.paused_until, now + self.pause_s)
+        return reason
+
+    def paused(self, now):
+        return now < self.paused_until
+
+    def remaining_s(self, now):
+        return max(0.0, self.paused_until - now)
 
 
 class HaltManager:
@@ -948,6 +1606,20 @@ def hedge_retry_delay(attempt):
     return min(60.0, 5.0 * (2 ** attempt))
 
 
+def lt_pending_err(err):
+    """Lighter pending-tx congestion (21506) / circuit-open marker.
+    2026-12-24: two unknown-outcome txs clogged the pending queue,
+    then 35 no-sleep fix retries hammered it. Treat as circuit-break."""
+    e = str(err or "")
+    return ("21506" in e or "too many pending" in e.lower()
+            or e.startswith("lighter_circuit_open"))
+
+
+def lt_circuit_backoff_s(streak):
+    """Circuit-break backoff ladder: 2,5,15,30,60,60... seconds."""
+    return [2.0, 5.0, 15.0, 30.0, 60.0][min(max(streak, 1) - 1, 4)]
+
+
 def close_retry_delay(attempt):
     """Delay before retrying an incomplete dual-taker close: fixed 1s.
 
@@ -1039,7 +1711,8 @@ def journal_open_pairs(rows, symbol, tol=0.0011):
                "qty": float(row.get("qty") or 0),
                "io_fills": [], "lt_fills": [], "io_fee": 0.0,
                "position_ts": None, "first_fill_ts": None,
-               "entry_locked_bps": None, "lt_filled_qty": 0.0}
+               "entry_locked_bps": None, "lt_filled_qty": 0.0,
+               "entry_dev_signed_bps": row.get("entry_dev_signed_bps")}
         pending.append(rec)
         return rec
 
@@ -1098,6 +1771,8 @@ def journal_open_pairs(rows, symbol, tol=0.0011):
                     "position_ts": seed.get("position_ts"),
                     "first_fill_ts": seed.get("first_fill_ts"),
                     "entry_locked_bps": seed.get("entry_locked_bps"),
+                    "entry_dev_signed_bps":
+                        seed.get("entry_dev_signed_bps"),
                     "lt_filled_qty": 0.0})
             continue
         if ev in ("dual_open_start", "io_maker_open"):
@@ -1150,6 +1825,9 @@ def journal_open_pairs(rows, symbol, tol=0.0011):
             rec["position_ts"] = _journal_ts(r)
             if r.get("pair_id"):
                 rec["pair_id"] = r["pair_id"]
+            if r.get("entry_dev_signed_bps") is not None:
+                rec["entry_dev_signed_bps"] = \
+                    float(r["entry_dev_signed_bps"])
             io_fills = _fills_from_row(r, "io_fills")
             lt_fills = _fills_from_row(r, "lt_fills")
             if io_fills:
@@ -1309,6 +1987,7 @@ def build_recovered_pairs(io_positions, lt_positions, journal_rows, cfg, now):
                 "symbol": sym, "direction": direction, "qty": qty,
                 "state": "position", "io_px": io_px,
                 "entry_locked_bps": entry_locked,
+                "entry_dev_signed_bps": rec.get("entry_dev_signed_bps"),
                 "roundtrip_bps": None,
                 "basis_bps": (lt_px / io_px - 1) * 1e4 if io_px else 0.0,
                 "io_fills": io_fills, "lt_fills": lt_fills,
@@ -1503,6 +2182,29 @@ class LighterClient:
         self._order_sent = OrderedDict()      # client_idx -> symbol
         self._order_ws_ready = set()          # market_ids subscribed
         self.last_confirm = {}
+        # Pending-tx circuit breaker (2026-12-24): after a 21506 or
+        # unknown-outcome tx, stop sending Lighter orders for a
+        # backoff window instead of retry-storming the clogged queue.
+        self._circuit_until = 0.0
+        self._circuit_streak = 0
+        self._circuit_reason = None
+
+    def circuit_remaining_s(self, now=None):
+        return max(0.0, self._circuit_until - (now or time.time()))
+
+    def _trip_circuit(self, err):
+        self._circuit_streak += 1
+        backoff = lt_circuit_backoff_s(self._circuit_streak)
+        self._circuit_until = time.time() + backoff
+        self._circuit_reason = str(err)[:200]
+        log.warning("lighter circuit open %.0fs (streak %d): %s",
+                    backoff, self._circuit_streak, self._circuit_reason)
+        return backoff
+
+    def _clear_circuit(self):
+        self._circuit_streak = 0
+        self._circuit_until = 0.0
+        self._circuit_reason = None
 
     def signer(self):
         if self._signer is None:
@@ -1725,7 +2427,10 @@ class LighterClient:
                 asyncio.shield(fut), timeout=ws_timeout)
         except asyncio.TimeoutError:
             result = None
-            interval = 0.1
+            # REST fallback降频 (2026-12-24): 0.5s doubling to 2s;
+            # WS push is primary, polling must not burn the shared
+            # 60/min Standard quota while the channel is clogged.
+            interval = 0.5
             while result is None and time.time() < deadline:
                 try:
                     result = await self._rest_inactive_order(
@@ -1741,7 +2446,7 @@ class LighterClient:
                         timeout=min(interval,
                                     max(0.0, deadline - time.time())))
                 except asyncio.TimeoutError:
-                    interval = min(interval * 2, 0.5)
+                    interval = min(interval * 2, 2.0)
             if result is None and fut.done() and not fut.cancelled():
                 result = fut.result()
         if result is None and reduce_only and is_ask is not None:
@@ -1807,6 +2512,11 @@ class LighterClient:
                 or client_idx in self._order_pending
                 or client_idx in self._order_terminal):
             return 0.0, 0.0, "duplicate_client_order_index"
+        remaining = self.circuit_remaining_s()
+        if remaining > 0:
+            # Circuit open: do NOT send (and do not register the
+            # client_idx, so the caller may retry it later).
+            return 0.0, 0.0, f"lighter_circuit_open:{remaining:.1f}s"
         price = scaled_int(worst_px, m["price_decimals"])
         fut = self.watch_order(client_idx)
         self._order_sent[client_idx] = symbol
@@ -1820,31 +2530,50 @@ class LighterClient:
                 order_type=lighter.SignerClient.ORDER_TYPE_LIMIT,
                 time_in_force=lighter.SignerClient.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
                 order_expiry=lighter.SignerClient.DEFAULT_IOC_EXPIRY,
-                reduce_only=reduce_only, api_key_index=self.key_index)
+                # No api_key_index: default 255 routes through the
+                # SDK NonceManager (local increment + per-key serial
+                # lock). Passing the explicit key bypassed it and
+                # every send HTTP-queried nextNonce (2026-12-24).
+                reduce_only=reduce_only)
         except Exception as e:
             # Outcome unknown: the order may still settle. Confirm the
             # SAME client_order_index via WS/REST; never resend blind.
             log.warning("lighter create_order outcome unknown %s: %s",
                         client_idx, e)
-            return await self._confirm_order(
-            symbol, client_idx, fut, started, is_ask=is_ask,
-            reduce_only=reduce_only)
+            if lt_pending_err(e):
+                self._trip_circuit(e)
+            fq, fquote, cerr = await self._confirm_order(
+                symbol, client_idx, fut, started, is_ask=is_ask,
+                reduce_only=reduce_only)
+            if cerr == "fill_confirm_timeout":
+                self._trip_circuit(cerr)
+            return fq, fquote, cerr
         resp_code = getattr(resp, "code", 200) or 200
         if err or resp_code != 200:
             self.unwatch_order(client_idx)
-            return 0.0, 0.0, str(err or
-                                  f"tx rejected code={resp_code} "
-                                  f"msg={getattr(resp, 'message', None)}")
-        return await self._confirm_order(
+            err_s = str(err or
+                        f"tx rejected code={resp_code} "
+                        f"msg={getattr(resp, 'message', None)}")
+            if lt_pending_err(err_s):
+                self._trip_circuit(err_s)
+            return 0.0, 0.0, err_s
+        fq, fquote, cerr = await self._confirm_order(
             symbol, client_idx, fut, started, is_ask=is_ask,
             reduce_only=reduce_only)
+        if cerr == "fill_confirm_timeout":
+            # Unknown outcome may still be pending on-chain; clog
+            # risk -> circuit-break before any further Lighter send.
+            self._trip_circuit(cerr)
+        elif cerr is None:
+            self._clear_circuit()
+        return fq, fquote, cerr
 
     async def update_leverage(self, symbol, leverage):
         import lighter
         return await self.signer().update_leverage(
             market_index=self.meta[symbol]["market_id"],
             margin_mode=lighter.SignerClient.CROSS_MARGIN_MODE,
-            leverage=leverage, api_key_index=self.key_index)
+            leverage=leverage)  # SDK NonceManager, see create_order
 
 
 # ---------- bot ----------
@@ -1855,11 +2584,51 @@ class Bot:
         self.hl = HLClient(cfg)
         self.lt = LighterClient(cfg)
         self.journal = Journal(os.path.join(BASE, "journal.jsonl"))
+        _gate = first_entry_gate_cfg(cfg) or {}
+        self._offset_history = offset_history_from_journal(
+            self.journal.rows(), self.symbols,
+            window=int(_gate.get("offset_window", 20)))
+        self._first_entry_block_log_ts = {}
+        if _gate:
+            log.info("first-entry gate offset seed %s", {
+                f"{s}/{d}": {
+                    "sample": len(v),
+                    "offset_roll": (None if not v else round(
+                        statistics.median(v), 3))}
+                for (s, d), v in self._offset_history.items()})
         self.io_books = {s: Book() for s in self.symbols}
         self.lt_books = {s: Book() for s in self.symbols}
         self.basis_series = {s: Series(cfg["basis_mean_window_s"]) for s in self.symbols}
         self.rt_series = {s: Series(300) for s in self.symbols}
+        self._last_series_persist = 0.0
+        loaded = load_basis_series(
+            os.path.join(BASE, BASIS_SERIES_FILE), self.basis_series,
+            time.time(), cfg["basis_mean_window_s"])
+        if loaded:
+            spans = {s: round(self.basis_series[s].span())
+                     for s in self.symbols}
+            log.info("loaded persisted basis series %s spans_s=%s",
+                     loaded, spans)
         self._preload_basis_samples()
+        # Deviation EMA state (2026-12-25): seeded from persisted
+        # series replay, then updated on the 1s series cadence in
+        # _update_series. Entry/reduce/target read this, not the
+        # raw 0.2s needle deviation.
+        _tau = deviation_ema_tau_s(cfg)
+        self.dev_ema = {}
+        self.dev_ema_ts = {}
+        if _tau:
+            _now = time.time()
+            for _s in self.symbols:
+                _mean = self.basis_series[_s].mean(
+                    _now, cfg["basis_mean_window_s"])
+                _ema, _ts = seed_deviation_ema(
+                    self.basis_series[_s], _mean, _tau, _now)
+                self.dev_ema[_s] = _ema
+                self.dev_ema_ts[_s] = _ts
+            log.info("deviation EMA tau=%.0fs seeded %s", _tau,
+                     {k: (None if v is None else round(v, 3))
+                      for k, v in self.dev_ema.items()})
         self.pairs = {}  # pair_id -> pair dict (state: maker|position|closing);
         # up to max_pairs_per_symbol pairs may share one symbol
         self.halts = HaltManager(
@@ -1871,6 +2640,19 @@ class Bot:
             confirm_s=cfg.get("basis_jump_confirm_s", 2.0),
             confirm_samples=cfg.get("basis_jump_confirm_samples", 2))
             for s in self.symbols}
+        # Spike circuit breaker (2026-12-24): per-symbol deviation
+        # needle -> pause normal open/close/reduce 15s (renewable).
+        # spike_breaker.enabled=false removes it entirely.
+        _sb = cfg.get("spike_breaker") or {}
+        self.spike_breakers = (
+            {s: SpikeBreaker(
+                jump_bps=_sb.get("jump_bps", 12.0),
+                jump_window_s=_sb.get("jump_window_s", 1.0),
+                dev_abs_max_bps=_sb.get("dev_abs_max_bps", 20.0),
+                pause_s=_sb.get("pause_s", 15.0))
+             for s in self.symbols}
+            if _sb.get("enabled", True) else {})
+        self._spike_log_ts = {}
         self.hedge_lock = asyncio.Lock()
         # Push-triggered evaluation (2026-12-21): WS book updates set
         # _book_event; tick_loop wakes immediately instead of polling
@@ -1888,6 +2670,7 @@ class Bot:
         self.stale_since = None          # majority-stale (global) since
         self.stale_since_by_symbol = {}  # per-symbol stale since
         self.jump_events = []  # (ts, symbol) recent basis jumps
+        self.bad_entry_cooldown_until = {}  # symbol -> ts; no new opens
         self.last_signal_log = {}
         self.seen_io_tids = set()
         self.backfill_tid_remaining = {}  # tid -> unbooked qty (split fills)
@@ -1913,7 +2696,13 @@ class Bot:
                             continue
                         s = r.get("symbol")
                         if s in self.basis_series and r.get("ts", 0) >= cutoff:
-                            self.basis_series[s].add(r["ts"], r["basis"])
+                            # never insert at/before the newest existing
+                            # point (persisted snapshot may already cover
+                            # this range; Series assumes sorted order)
+                            ser = self.basis_series[s]
+                            if ser.data and r["ts"] <= ser.data[-1][0]:
+                                continue
+                            ser.add(r["ts"], r["basis"])
                             n += 1
             except OSError:
                 continue
@@ -1932,6 +2721,96 @@ class Bot:
     @property
     def halt_reason(self):
         return self.halts.reason
+
+    def bad_entry_cooldown_remaining(self, symbol, now=None):
+        until = getattr(self, "bad_entry_cooldown_until", {}).get(symbol, 0.0)
+        return max(0.0, until - (time.time() if now is None else now))
+
+    def spike_paused(self, symbol, now):
+        br = getattr(self, "spike_breakers", {}).get(symbol)
+        return br is not None and br.paused(now)
+
+    def _update_spike_breakers(self, now):
+        """Feed current deviation (basis - 4h mean) to each symbol's
+        spike breaker. Runs every tick_live evaluation (0.2s push
+        throttle) so a 1s needle is seen before the same tick can
+        open/close/reduce into it. Stale books (>5s, same cutoff as
+        series sampling) are not fed: stale protections own that."""
+        for s, br in getattr(self, "spike_breakers", {}).items():
+            io_b, lt_b = self.io_books[s], self.lt_books[s]
+            if not (io_b.mid and lt_b.mid) or io_b.age(now) >= 5 \
+                    or lt_b.age(now) >= 5:
+                continue
+            sp = locked_spreads(io_b, lt_b, self.cfg["notional_usd"])
+            if not sp:
+                continue
+            mean = self.basis_series[s].mean(
+                now, self.cfg["basis_mean_window_s"])
+            if mean is None:
+                continue
+            dev = sp["basis_bps"] - mean
+            was_paused = br.paused(now)
+            reason = br.feed(dev, now)
+            if reason is None:
+                continue
+            # Journal/log the trip; renewals throttled to 1/5s/symbol
+            # so a needle storm cannot flood the journal.
+            if not was_paused or now - self._spike_log_ts.get(s, 0) >= 5:
+                self._spike_log_ts[s] = now
+                log.warning("spike breaker %s %s; normal open/close/"
+                            "reduce paused %.0fs", s, reason, br.pause_s)
+                self.journal.write(
+                    "spike_breaker", symbol=s, reason=reason,
+                    deviation_bps=round(dev, 2),
+                    pause_s=br.pause_s, renewed=was_paused)
+
+    def _note_bad_entry(self, symbol, realized_entry_bps, now=None):
+        """Bad-lock cooldown (2026-12-23): realized entry locked below
+        bad_entry_exit_bps (-2bp) -> no NEW opens in this symbol for
+        bad_entry_cooldown_s (180s). Exits/reductions of existing
+        pairs are unaffected. In-memory only, like the 60s target
+        open cooldown; first detection starts the clock (repeated
+        ticks while the bad pair is still closing do not extend it
+        or spam the journal)."""
+        now = time.time() if now is None else now
+        cooldown_s = float(self.cfg.get("bad_entry_cooldown_s", 0.0) or 0.0)
+        if cooldown_s <= 0:
+            return 0.0
+        until = now + cooldown_s
+        existing = self.bad_entry_cooldown_until.get(symbol, 0.0)
+        if existing > now:
+            return existing
+        self.bad_entry_cooldown_until[symbol] = until
+        self.journal.write(
+            "bad_entry_cooldown", symbol=symbol,
+            realized_entry_locked_bps=round(float(realized_entry_bps), 4),
+            cooldown_s=cooldown_s, until_ts=until)
+        log.warning("bad-entry cooldown %s %.0fs (realized locked %.2fbp): "
+                    "no new opens", symbol, cooldown_s, realized_entry_bps)
+        return until
+
+    def _lt_blocked(self):
+        """(blocked, reason, retry_after_s): Lighter channel clogged
+        (circuit open) or safety HALT latched. While blocked, a
+        balanced pair must NOT close its io leg (2026-12-24: HALT
+        only stopped new opens, bot kept closing io legs of other
+        NVDA pairs while Lighter was clogged -> naked short).
+        Closing a lone naked leg itself stays allowed."""
+        remaining = self.lt.circuit_remaining_s()
+        if remaining > 0:
+            return True, "lighter_circuit_open", remaining
+        if self.halts.halted and self.halts.kind == "safety":
+            # Only channel/naked-leg safety halts block io closes.
+            # Loss-limit halts must still allow exits (they reduce
+            # risk; blocking them would trap the position).
+            reason = str(self.halts.reason or "")
+            if any(k in reason for k in (
+                    "unknown outcome", "naked", "hedge incomplete",
+                    "parallel", "recovery mismatch",
+                    "dual close retry exhausted",
+                    "close retry exhausted")):
+                return True, f"safety_halt:{reason}", 30.0
+        return False, None, 0.0
 
     def halt(self, reason):
         """Safety HALT: latches, never auto-recovers (naked/hedge failure,
@@ -2221,7 +3100,11 @@ class Bot:
                                    direction=p["direction"], qty=p["qty"],
                                    io_fills=p["io_fills"],
                                    lt_fills=p["lt_fills"],
-                                   io_fee_usd=p["io_fee"],
+                                   io_fee_usd=p["io_fee"], io_px=p.get("io_px"),
+                                   target_position=bool(
+                                       target_position_cfg(self.cfg)),
+                                   entry_dev_signed_bps=p.get(
+                                       "entry_dev_signed_bps"),
                                    realized_entry_locked_bps=realized_entry_locked_bps(
                                        p["direction"], p["io_fills"],
                                        p["lt_fills"]))
@@ -2340,8 +3223,9 @@ class Bot:
                 if err == "canceled-reduce-only":
                     canceled_reduce_only = True
                     break
-                if err == "fill_confirm_timeout":
-                    # Outcome unknown: do NOT blindly fire the next
+                if err == "fill_confirm_timeout" or lt_pending_err(err):
+                    # Outcome unknown / pending clog: do NOT blindly
+                    # fire the next
                     # ladder rung (the first order may still settle).
                     # Naked-leg HALT + delayed retry/reconcile handles it.
                     break
@@ -2412,7 +3296,8 @@ class Bot:
         try:
             attempt = 0
             while p["partial"].qty > 0:
-                delay = hedge_retry_delay(attempt)
+                delay = max(hedge_retry_delay(attempt),
+                            self.lt.circuit_remaining_s() + 1.0)
                 log.warning("hedge retry %s in %.0fs (attempt %d, naked "
                             "qty=%.6f, naked for %.0fs)", p["symbol"], delay,
                             attempt + 1, p["partial"].qty,
@@ -2548,7 +3433,18 @@ class Bot:
     def _lt_limit_fresh(self, symbol, plan_dir, qty, slip, lt_is_ask,
                         fallback=None):
         """Lighter IOC limit off the CURRENT book: depth-plan limit
-        when the plan covers the qty, else touch +/- slip bound."""
+        when the plan covers the qty, else touch +/- slip bound.
+
+        The plan direction MUST follow the actual Lighter side, not
+        the pair's entry direction: plan_crossable("buy_io") prices
+        a Lighter SELL (bid*(1-slip)), "sell_io" a Lighter BUY
+        (ask*(1+slip)). 2026-12-24 00:20 SNDK: sell_io open, io
+        missed, LT long filled; the unwind SELL was priced with
+        plan_dir="sell_io" -> ask*(1+slip), and widening slip only
+        raised the sell limit, so all 5 fix attempts missed and
+        left a naked LT long. Derive plan_dir from lt_is_ask so a
+        mismatched caller can never invert the bound again."""
+        plan_dir = "buy_io" if lt_is_ask else "sell_io"
         plan = plan_crossable(
             self.io_books[symbol], self.lt_books[symbol], plan_dir,
             qty, min_edge_bps=-1e9, slippage_bps=slip)
@@ -2641,6 +3537,310 @@ class Bot:
                                  return_exceptions=True)
         if p.get("dual_ctx") is ctx:
             p.pop("dual_ctx", None)
+
+    # ----- parallel dual-taker (2026-12-23 user: 双并发试试) -----
+    # Both legs IOC at once; a missed leg leaves a naked delta that
+    # is fixed IMMEDIATELY on response (no 1s wait), repriced off
+    # the fresh book each attempt, at most dual_taker_parallel_fix_max
+    # (5) attempts. WS increment hedge is disabled in parallel mode
+    # (no dual_ctx) so the Lighter leg can never double-send.
+    def _parallel_enabled(self):
+        return bool(self.cfg.get("dual_taker_parallel"))
+
+    def _parallel_fix_max(self):
+        return int(self.cfg.get("dual_taker_parallel_fix_max", 5))
+
+    @staticmethod
+    def _parallel_fix_slip(base_slip, attempt):
+        """Fix slip widens per attempt: base, 2x, 5, 10, 20bp.
+        2026-12-23 first parallel SNDK: io missed, LT filled,
+        5 buy-back attempts at fixed 1.5bp all rejected -> naked
+        LT leg. A naked leg must flatten; widening the bound on
+        retries (fresh book each time) is the existing hedge
+        ladder's approach. IOC still fills at best touch."""
+        ladder = [base_slip, max(base_slip * 2, 3.0), 5.0, 10.0, 20.0]
+        return ladder[min(attempt - 1, len(ladder) - 1)]
+
+    async def _lt_ioc_book(self, p, is_ask, qty, limit_px, reduce_only):
+        """Send one Lighter IOC and book any fill on the pair.
+        Returns (fq, fquote, err). Unknown outcome (timeout /
+        exception) returns fq=0 with err set; caller must not
+        blindly resend."""
+        try:
+            fq, fquote, err = await self.lt.ioc_order(
+                p["symbol"], is_ask, qty, limit_px,
+                reduce_only=reduce_only,
+                client_idx=self.next_client_idx())
+        except Exception as e:
+            log.error("parallel lt leg error %s: %s", p["symbol"], e)
+            return 0.0, 0.0, str(e)
+        if fq > 0:
+            signed = -fq if is_ask else fq
+            p["lt_fills"].append((signed, fquote / fq))
+        return fq, fquote, err
+
+    def _io_market_slip(self):
+        """io market-equivalent IOC bound (bp) or None if unset."""
+        v = self.cfg.get("io_market_slippage_bps")
+        return float(v) if v else None
+
+    def _io_limit_fresh(self, symbol, is_buy, slip):
+        """io IOC limit off the CURRENT book touch +/- slip bound.
+        Market mode widens to io_market_slippage_bps (50bp)."""
+        mkt = self._io_market_slip()
+        if mkt:
+            slip = max(slip, mkt)
+        book = self.io_books[symbol]
+        touch = book.ask if is_buy else book.bid
+        if not touch:
+            return None
+        f = slip / 1e4
+        return touch * (1 + f if is_buy else 1 - f)
+
+    async def _parallel_fix_open(self, p, slip):
+        """Open delta fix: LT order signed=-delta balances the pair
+        (io excess -> hedge; LT excess -> trim/unwind excess).
+        Fresh book + same open slip bound every attempt, no sleep,
+        max 5 attempts. Returns True when balanced."""
+        symbol, direction = p["symbol"], p["direction"]
+        dust = dust_tolerance(self.cfg, symbol)
+        lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
+        for attempt in range(1, self._parallel_fix_max() + 1):
+            io_signed = sum(q for q, _ in p["io_fills"])
+            lt_signed = sum(q for q, _ in p["lt_fills"])
+            delta = io_signed + lt_signed
+            if abs(delta) <= dust:
+                return True
+            qty = round_qty(abs(delta), lt_dec)
+            if qty <= dust:
+                return True
+            is_ask = delta > 0  # order signed = -delta
+            fix_slip = self._parallel_fix_slip(slip, attempt)
+            # Price by the FIX side, not entry direction: hedging an
+            # io excess keeps the entry side, unwinding an LT excess
+            # flips it (sell LT -> bid*(1-slip), buy -> ask*(1+slip)).
+            limit = self._lt_limit_fresh(
+                symbol, "buy_io" if is_ask else "sell_io",
+                qty, fix_slip, is_ask)
+            if limit is None:
+                self.journal.write(
+                    "dual_parallel_fix_no_book", symbol=symbol,
+                    pair_id=p.get("id"), kind="open", attempt=attempt,
+                    delta=delta)
+                continue
+            agg_lt = self._agg_pair_net(symbol)[1]
+            ro = reduce_only_for_net(
+                agg_lt, -qty if is_ask else qty, dust)
+            sent = time.time()
+            fq, fquote, err = await self._lt_ioc_book(
+                p, is_ask, qty, limit, ro)
+            self.journal.write(
+                "dual_parallel_fix", symbol=symbol, pair_id=p.get("id"),
+                kind="open", attempt=attempt, delta=delta,
+                req_qty=qty, filled_qty=fq, limit_px=limit,
+                slip_bps=fix_slip,
+                reduce_only=ro, err=err,
+                elapsed_ms=round((time.time() - sent) * 1000, 1))
+            if err == "fill_confirm_timeout" or lt_pending_err(err):
+                # Unknown/clogged: stop fix retries immediately
+                # (no 0.09s x5 storm); HALT blocks other io closes.
+                self.halt(f"parallel open fix unknown outcome {symbol}")
+                return False
+        io_signed = sum(q for q, _ in p["io_fills"])
+        lt_signed = sum(q for q, _ in p["lt_fills"])
+        if abs(io_signed + lt_signed) <= dust:
+            return True
+        self.journal.write(
+            "dual_parallel_fix_exhausted", symbol=symbol,
+            pair_id=p.get("id"), kind="open",
+            delta=io_signed + lt_signed)
+        self.halt(f"parallel open naked delta {symbol} "
+                  f"{io_signed + lt_signed:.6f}")
+        return False
+
+    async def _parallel_fix_close(self, p, reason, partial, slip,
+                                  io_is_buy):
+        """Close delta fix, max 5 immediate attempts, fresh book:
+        naked io excess -> io IOC; naked LT excess -> LT IOC;
+        balanced remainder (full close) -> both legs IOC in
+        parallel again. Partial reduce stops once balanced.
+        Returns (io_filled_now_delta, lt_filled_delta) booked by
+        fix attempts."""
+        symbol, direction = p["symbol"], p["direction"]
+        dust = dust_tolerance(self.cfg, symbol)
+        io_dec, lt_dec = symbol_qty_decimals(self.cfg, symbol)
+        # Fix sides are derived from the ACTUAL nets/delta each
+        # attempt, never from entry direction alone (2026-12-24
+        # SNDK unwind priced off the wrong side; an over-closed
+        # leg flips sign and direction-based sides would add to
+        # the naked leg instead of flattening it). io_is_buy arg
+        # is kept for signature compatibility only.
+        io_fix_filled = 0.0
+        lt_fix_filled = 0.0
+        for attempt in range(1, self._parallel_fix_max() + 1):
+            io_net = sum(q for q, _ in p["io_fills"])
+            lt_net = sum(q for q, _ in p["lt_fills"])
+            if abs(io_net) <= dust and abs(lt_net) <= dust:
+                break
+            delta = io_net + lt_net
+            if abs(delta) <= dust:
+                if partial:
+                    break  # reduce slice done, remainder balanced
+                # Balanced remainder: parallel-close both legs again.
+                # Sides from net signs: sell a long, buy back a short.
+                io_qty = round_qty(abs(io_net), io_dec)
+                lt_qty = round_qty(abs(lt_net), lt_dec)
+                io_is_buy = io_net < 0
+                lt_is_ask = lt_net > 0
+                fix_slip = self._parallel_fix_slip(slip, attempt)
+                io_limit = self._io_limit_fresh(
+                    symbol, io_is_buy, fix_slip)
+                lt_limit = self._lt_limit_fresh(
+                    symbol, "buy_io" if lt_is_ask else "sell_io",
+                    lt_qty, fix_slip, lt_is_ask)
+                if io_limit is None or lt_limit is None:
+                    self.journal.write(
+                        "dual_parallel_fix_no_book", symbol=symbol,
+                        pair_id=p.get("id"), kind="close",
+                        attempt=attempt, delta=delta)
+                    continue
+                blocked, breason, _ = self._lt_blocked()
+                if blocked:
+                    # Balanced remainder: never close io leg while
+                    # Lighter channel/HALT blocked.
+                    self.journal.write(
+                        "dual_parallel_fix_blocked", symbol=symbol,
+                        pair_id=p.get("id"), kind="close_both",
+                        reason=breason)
+                    break
+                agg_io, agg_lt = self._agg_pair_net(symbol)
+                io_ro = reduce_only_for_net(
+                    agg_io, io_qty if io_is_buy else -io_qty, dust)
+                lt_ro = reduce_only_for_net(
+                    agg_lt, -lt_qty if lt_is_ask else lt_qty, dust)
+                cloid = "0x" + hashlib.md5(
+                    f"parfix{time.time()}{symbol}{attempt}".encode()
+                ).hexdigest()
+                p["awaiting_io_fill"] = True
+                booked_before = p.get("close_filled_qty", 0.0)
+                io_task = asyncio.create_task(self.hl.place_ioc(
+                    symbol, io_is_buy, io_limit, io_qty, io_ro, cloid))
+                lt_task = asyncio.create_task(self._lt_ioc_book(
+                    p, lt_is_ask, lt_qty, lt_limit, lt_ro))
+                io_resp, lt_res = await asyncio.gather(
+                    io_task, lt_task, return_exceptions=True)
+                p["awaiting_io_fill"] = False
+                if isinstance(io_resp, Exception):
+                    log.error("parallel fix io error %s: %s",
+                              symbol, io_resp)
+                    io_resp = None
+                fq, fquote, lt_err = (0.0, 0.0, str(lt_res)) \
+                    if isinstance(lt_res, Exception) else lt_res
+                lt_fix_filled += fq
+                _, io_filled2, _ = self._extract_ioc(io_resp) \
+                    if io_resp is not None else (None, 0.0, None)
+                if io_filled2 > 0:
+                    await self._wait_io_booked(
+                        p, booked_before + io_filled2, closing=True)
+                elif io_resp is None:
+                    await self._backfill_io_side(p, closing=True)
+                io_fix_filled += max(
+                    0.0, p.get("close_filled_qty", 0.0) - booked_before)
+                self.journal.write(
+                    "dual_parallel_fix", symbol=symbol,
+                    pair_id=p.get("id"), kind="close_both",
+                    attempt=attempt, io_req_qty=io_qty,
+                    io_filled=io_filled2, lt_req_qty=lt_qty,
+                    lt_filled=fq, lt_err=lt_err, slip_bps=fix_slip,
+                    io_limit_px=io_limit, lt_limit_px=lt_limit)
+                if lt_err == "fill_confirm_timeout" or \
+                        lt_pending_err(lt_err):
+                    self.halt(
+                        f"parallel close fix unknown outcome {symbol}")
+                    break
+                continue
+            # Naked imbalance: close the excess leg only.
+            io_excess = abs(io_net) > abs(lt_net)
+            if io_excess:
+                # Order signed = -delta on io: buy iff delta < 0.
+                io_is_buy = delta < 0
+                qty = round_qty(abs(delta), io_dec)
+                fix_slip = self._parallel_fix_slip(slip, attempt)
+                limit = self._io_limit_fresh(symbol, io_is_buy, fix_slip)
+                if limit is None or qty <= dust:
+                    continue
+                agg_io = self._agg_pair_net(symbol)[0]
+                io_ro = reduce_only_for_net(
+                    agg_io, qty if io_is_buy else -qty, dust)
+                cloid = "0x" + hashlib.md5(
+                    f"parfixio{time.time()}{symbol}{attempt}".encode()
+                ).hexdigest()
+                booked_before = p.get("close_filled_qty", 0.0)
+                p["awaiting_io_fill"] = True
+                sent = time.time()
+                try:
+                    resp = await self.hl.place_ioc(
+                        symbol, io_is_buy, limit, qty, io_ro, cloid)
+                except Exception as e:
+                    log.error("parallel fix io error %s: %s", symbol, e)
+                    resp = None
+                finally:
+                    p["awaiting_io_fill"] = False
+                _, filled2, _ = self._extract_ioc(resp) \
+                    if resp is not None else (None, 0.0, None)
+                if filled2 > 0:
+                    await self._wait_io_booked(
+                        p, booked_before + filled2, closing=True)
+                elif resp is None:
+                    await self._backfill_io_side(p, closing=True)
+                got = max(0.0, p.get("close_filled_qty", 0.0)
+                          - booked_before)
+                io_fix_filled += got
+                self.journal.write(
+                    "dual_parallel_fix", symbol=symbol,
+                    pair_id=p.get("id"), kind="close_io",
+                    attempt=attempt, delta=delta, req_qty=qty,
+                    filled_qty=got, limit_px=limit, slip_bps=fix_slip,
+                    reduce_only=io_ro,
+                    io_resp=str(resp)[:300],
+                    elapsed_ms=round((time.time() - sent) * 1000, 1))
+            else:
+                # Order signed = -delta on LT: sell iff delta > 0,
+                # priced bid*(1-slip); buy priced ask*(1+slip).
+                lt_is_ask = delta > 0
+                qty = round_qty(abs(delta), lt_dec)
+                fix_slip = self._parallel_fix_slip(slip, attempt)
+                limit = self._lt_limit_fresh(
+                    symbol, "buy_io" if lt_is_ask else "sell_io",
+                    qty, fix_slip, lt_is_ask)
+                if limit is None or qty <= dust:
+                    continue
+                agg_lt = self._agg_pair_net(symbol)[1]
+                lt_ro = reduce_only_for_net(
+                    agg_lt, -qty if lt_is_ask else qty, dust)
+                sent = time.time()
+                fq, fquote, err = await self._lt_ioc_book(
+                    p, lt_is_ask, qty, limit, lt_ro)
+                lt_fix_filled += fq
+                self.journal.write(
+                    "dual_parallel_fix", symbol=symbol,
+                    pair_id=p.get("id"), kind="close_lt",
+                    attempt=attempt, delta=delta, req_qty=qty,
+                    filled_qty=fq, limit_px=limit, slip_bps=fix_slip,
+                    reduce_only=lt_ro, err=err,
+                    elapsed_ms=round((time.time() - sent) * 1000, 1))
+                if err == "fill_confirm_timeout" or lt_pending_err(err):
+                    self.halt(
+                        f"parallel close fix unknown outcome {symbol}")
+                    break
+        io_net = sum(q for q, _ in p["io_fills"])
+        lt_net = sum(q for q, _ in p["lt_fills"])
+        if abs(io_net + lt_net) > dust:
+            self.journal.write(
+                "dual_parallel_fix_exhausted", symbol=symbol,
+                pair_id=p.get("id"), kind="close",
+                delta=io_net + lt_net, io_net=io_net, lt_net=lt_net)
+        return io_fix_filled, lt_fix_filled
 
     async def _backfill_io_side(self, p, closing=False):
         """Book missed io fills for one side from REST, tid-deduped and
@@ -2752,39 +3952,94 @@ class Bot:
                 signed = -fq if is_ask else fq
                 p["lt_fills"].append((signed, fquote / fq))
                 filled += fq
-            if err in ("fill_confirm_timeout", "canceled-reduce-only"):
+            if err in ("fill_confirm_timeout", "canceled-reduce-only") \
+                    or lt_pending_err(err):
                 break
         return qty - filled <= dust_tolerance(self.cfg, symbol)
 
     # ----- open / close -----
+    def _record_offset_attempt(self, symbol, direction, offset_bps):
+        gate = first_entry_gate_cfg(self.cfg) or {}
+        window = int(gate.get("offset_window", 20))
+        hist = getattr(self, "_offset_history", None)
+        if hist is None:
+            hist = {}; self._offset_history = hist
+        values = hist.setdefault((symbol, direction), [])
+        values.append(float(offset_bps))
+        del values[:-window]
+
+    def _first_entry_gate_ok(self, symbol, direction, info, plan):
+        """Apply first-entry eff/margin gate to a valid depth plan.
+        Records the attempt offset (adds included) after deciding,
+        so current attempt never enters its own offset_roll.
+        Blocked first entries journal/log/sample at most once per
+        blocked_log_interval_s per symbol/direction."""
+        gate = first_entry_gate_cfg(self.cfg)
+        if not gate:
+            return True
+        dev_abs = abs(float(info.get("basis_deviation_bps") or 0.0))
+        plan_margin = float(plan["avg_edge_bps"])
+        offset = dev_abs - plan_margin
+        values = getattr(self, "_offset_history", {}).get(
+            (symbol, direction), [])
+        decision = first_entry_gate_decision(
+            self.cfg, self.pairs, symbol, plan_margin, values)
+        info["first_entry_gate"] = decision
+        if decision["allowed"]:
+            self._record_offset_attempt(symbol, direction, offset)
+            return True
+        now = time.time()
+        key = (symbol, direction)
+        last = getattr(self, "_first_entry_block_log_ts", {})
+        interval = float(gate.get("blocked_log_interval_s", 30.0))
+        if now - last.get(key, 0.0) >= interval:
+            last[key] = now; self._first_entry_block_log_ts = last
+            self._record_offset_attempt(symbol, direction, offset)
+            reason = "; ".join(decision["reasons"])
+            log.info(
+                "skip first entry %s %s %s dev=%.2fbp "
+                "plan_margin=%.2fbp eff=%s offset_roll=%s "
+                "sample=%d threshold=%.2fbp",
+                symbol, direction, reason, dev_abs, plan_margin,
+                (None if decision["eff_bps"] is None else
+                 round(decision["eff_bps"], 3)),
+                (None if decision["offset_roll_bps"] is None else
+                 round(decision["offset_roll_bps"], 3)),
+                decision["sample"], decision["threshold_bps"])
+            self.journal.write(
+                "first_entry_gate_blocked", symbol=symbol,
+                direction=direction, reason=reason,
+                deviation_bps=round(dev_abs, 3),
+                plan_margin_bps=round(plan_margin, 3),
+                eff_bps=(None if decision["eff_bps"] is None else
+                         round(decision["eff_bps"], 3)),
+                offset_roll_bps=(
+                    None if decision["offset_roll_bps"] is None else
+                    round(decision["offset_roll_bps"], 3)),
+                offset_bps=round(offset, 3),
+                sample=decision["sample"],
+                threshold_bps=decision["threshold_bps"],
+                other_held=decision["other_held"])
+        return False
+
     async def try_open(self, symbol, direction, info):
         cfg = self.cfg
         if not trade_enabled(cfg, symbol):
             return False
         if self.halts.halted_for(symbol):
             return False
+        if self.lt.circuit_remaining_s() > 0:
+            return False  # Lighter clogged: io leg would go naked
+        if self.bad_entry_cooldown_remaining(symbol) > 0:
+            return False
         if not can_open_symbol(cfg, self.pairs, symbol):
             return False
         px = info["io_px"]
-        qty = cfg["notional_usd"] / px
+        order_usd = float(info.get("order_usd") or cfg["notional_usd"])
+        qty = order_usd / px
         sz_dec = self.hl.meta[symbol]["sz_decimals"]
         qty = round_qty(qty, sz_dec)
         if qty * px < 10:
-            return False
-        try:
-            hl_usdc, _ = await self.hl.balances()
-            lt_auth = await self.lt.auth_check()
-        except Exception as e:
-            log.warning("balance precheck failed %s", e); return False
-        mp = cfg.get("margin_precheck_usd", {})
-        need_hl = mp.get("io_isolated", 30) if cfg["symbols"][symbol]["io_isolated"] \
-            else mp.get("io_cross", 25)
-        need_lt = mp.get("lighter", 25)
-        if hl_usdc < need_hl or lt_auth.get("available_balance", 0) < need_lt:
-            # margin short: skip this pair, do not HALT (other pairs may fit)
-            log.info("skip open %s: balance hl=%.2f(need %s) lt=%.2f(need %s)",
-                     symbol, hl_usdc, need_hl,
-                     lt_auth.get("available_balance", 0), need_lt)
             return False
         is_buy = direction == "buy_io"
         dual = bool(cfg.get("dual_taker_enabled"))
@@ -2797,11 +4052,13 @@ class Bot:
                 "dual_taker_min_marginal_edge_bps",
                 cfg.get("io_taker_fee_bps", 0.9)
                 + cfg.get("lighter_taker_fee_bps", 0.0))
+            open_lt_slip = cfg.get(
+                "dual_taker_open_slippage_bps",
+                cfg.get("dual_taker_slippage_bps", 1.5))
             plan = plan_crossable(
                 self.io_books[symbol], self.lt_books[symbol], direction,
-                qty, min_edge,
-                slippage_bps=cfg.get("dual_taker_open_slippage_bps",
-                                     cfg.get("dual_taker_slippage_bps", 1.5)))
+                qty, min_edge, slippage_bps=open_lt_slip,
+                io_slippage_bps=sliding_slip_bps(cfg, "open", None))
             if plan is None or plan["qty"] < qty * 0.9:
                 log.info("skip open %s dual depth gate plan=%s qty=%s",
                          symbol, plan, qty)
@@ -2815,6 +4072,32 @@ class Bot:
             qty = math.floor(plan["qty"] * (10 ** sz_dec)) / (10 ** sz_dec)
             if qty * px < 10:
                 return False
+            # First-entry quality gate before balance API calls:
+            # blocked signals must not hammer balances every tick.
+            if not self._first_entry_gate_ok(
+                    symbol, direction, info, plan):
+                return False
+        try:
+            hl_usdc, _ = await self.hl.balances()
+            lt_auth = await self.lt.auth_check()
+        except Exception as e:
+            log.warning("balance precheck failed %s", e); return False
+        mp = cfg.get("margin_precheck_usd", {})
+        need_hl = mp.get("io_isolated", 30) if cfg["symbols"][symbol]["io_isolated"] \
+            else mp.get("io_cross", 25)
+        need_lt = mp.get("lighter", 25)
+        if target_formula(cfg):
+            # Margin precheck scales with order size: $300->$45,
+            # $100->$15 (8x margin $12.5 + buffer).
+            scale = order_usd / float(cfg.get("notional_usd", 300.0))
+            need_hl = need_hl * scale
+            need_lt = need_lt * scale
+        if hl_usdc < need_hl or lt_auth.get("available_balance", 0) < need_lt:
+            # margin short: skip this pair, do not HALT (other pairs may fit)
+            log.info("skip open %s: balance hl=%.2f(need %s) lt=%.2f(need %s)",
+                     symbol, hl_usdc, need_hl,
+                     lt_auth.get("available_balance", 0), need_lt)
+            return False
         self.pair_seq += 1
         pid = f"{symbol}-{int(time.time())}-{self.pair_seq}"
         cloid = "0x" + hashlib.md5(f"{time.time()}{pid}".encode()).hexdigest()
@@ -2823,6 +4106,11 @@ class Bot:
              "state": "opening" if dual else "maker",
              "io_px": px, "entry_locked_bps": info["entry"],
              "roundtrip_bps": info["roundtrip"], "basis_bps": info["basis_bps"],
+             "entry_dev_signed_bps": (
+                 None if info.get("basis_deviation_bps") is None else
+                 float(info["basis_deviation_bps"])
+                 if direction == "buy_io"
+                 else -float(info["basis_deviation_bps"])),
              "io_fills": [], "lt_fills": [], "io_fee": 0.0, "lt_fee": 0.0,
              "io_filled_qty": 0.0, "close_filled_qty": 0.0, "hedged_qty": 0.0,
              "partial": PartialHedge(cfg["partial_hedge_min_usd"]),
@@ -2831,12 +4119,16 @@ class Bot:
              "cloid": cloid, "last_recheck": time.time(),
              "ladder_tier": info.get("ladder_tier"),
              "ladder_threshold_bps": info.get("ladder_threshold_bps"),
+             "order_usd": order_usd,
+             "target_usd": info.get("target_usd"),
              "ladder_reduce_count": 0,
              "lt_mid_at_open": self.lt_books[symbol].mid}
         # Re-check HALT right before placing: a hedge failure in another
         # pair may have halted while balance prechecks were in flight
         # (2026-12-18 META maker opened 1s after hedge-incomplete HALT).
         if self.halts.halted_for(symbol) or \
+                self.lt.circuit_remaining_s() > 0 or \
+                self.bad_entry_cooldown_remaining(symbol) > 0 or \
                 not can_open_symbol(cfg, self.pairs, symbol):
             log.warning("open aborted pre-place %s halt=%s", symbol,
                         self.halt_reason
@@ -2867,12 +4159,17 @@ class Bot:
         self.journal.write("io_maker_open", symbol=symbol, direction=direction,
                            px=px, qty=qty, oid=oid, pair_id=pid,
                            entry_locked_bps=info["entry"],
+                           entry_dev_signed_bps=p.get(
+                               "entry_dev_signed_bps"),
                            roundtrip_bps=info["roundtrip"],
                            open_pairs=len(self.pairs))
         return True
 
     async def _dual_open(self, p, plan, info, cloid):
-        """Sequential io-first dual-taker open (2026-12-21).
+        """Dual-taker open. Parallel mode (dual_taker_parallel,
+        2026-12-23): both legs IOC at once, missed leg fixed
+        immediately (fresh book, max 5). Sequential io-first
+        otherwise (2026-12-21):
         io IOC first; zero fill aborts WITHOUT sending Lighter
         (no trim churn). WS fill pushes hedge each filled increment
         on Lighter immediately (no waiting for the io REST
@@ -2890,110 +4187,196 @@ class Bot:
             lt_limit_px=plan["lt_limit_px"],
             plan_avg_edge_bps=plan["avg_edge_bps"],
             plan_worst_edge_bps=plan["worst_edge_bps"],
-            entry_locked_bps=info["entry"])
+            entry_locked_bps=info["entry"],
+            entry_dev_signed_bps=p.get("entry_dev_signed_bps"),
+            first_entry_gate=info.get("first_entry_gate"),
+            parallel=self._parallel_enabled())
         started = time.time()
         open_slip = self.cfg.get(
             "dual_taker_open_slippage_bps",
             self.cfg.get("dual_taker_slippage_bps", 1.5))
-        ctx = self._dual_ctx_new(
-            p, "open", qty, qty, lt_is_ask, False, direction, open_slip)
-        ctx["started"] = started
-        try:
-            io_resp = await self.hl.place_ioc(
-                symbol, is_buy, plan["io_limit_px"], qty, False, cloid)
-        except Exception as e:
-            log.error("dual open io leg error %s: %s", symbol, e)
-            io_resp = None
-        finally:
+        if self._parallel_enabled():
+            # Parallel (2026-12-23): both IOCs dispatched before
+            # either is awaited; no dual_ctx, so WS fills only book
+            # and never spawn an increment hedge (no double-send).
+            lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
+            lt_qty_full = round_qty(qty, lt_dec)
+            io_task = asyncio.create_task(self.hl.place_ioc(
+                symbol, is_buy, plan["io_limit_px"], qty, False, cloid))
+            lt_task = asyncio.create_task(self._lt_ioc_book(
+                p, lt_is_ask, lt_qty_full, plan["lt_limit_px"], False))
+            io_resp, lt_res = await asyncio.gather(
+                io_task, lt_task, return_exceptions=True)
             p["awaiting_io_fill"] = False
-        oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
-            if io_resp is not None else (None, 0.0, None)
-        if oid:
-            p["io_oid"] = oid
-        if io_resp_filled > 0:
-            await self._wait_io_booked(p, io_resp_filled, closing=False)
-        elif io_explicit_no_fill(io_resp):
-            pass  # terminal zero-fill: abort now, no 0.5s wait
-        else:
-            # Fill may still race in via WS; give it a brief window.
-            await self._wait_io_booked(p, qty, closing=False, timeout_s=0.5)
-        await self._settle_dual_ctx(p, ctx)
-        dust0 = dust_tolerance(self.cfg, symbol)
-        if p["io_filled_qty"] <= dust0:
-            # io zero-filled: abort, Lighter never sent (no WS fill,
-            # so no push hedge could have fired).
-            self.pairs.pop(p["id"], None)
-            self.journal.write(
-                "dual_open_aborted_io_no_fill", symbol=symbol,
-                pair_id=p["id"], qty=qty, lt_sent=ctx["sends"] > 0,
-                ws_hedge_sends=ctx["sends"],
-                io_resp=str(io_resp)[:300],
-                elapsed_ms=round((time.time() - started) * 1000, 1))
-            return False
-        # Hedge exactly the io filled qty: WS push increments may
-        # already have attempted some/all of it; send only the
-        # unattempted remainder, repriced off the fresh book.
-        lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
-        lt_qty = round_qty(p["io_filled_qty"], lt_dec)
-        lt_remain = round_qty(lt_qty - ctx["lt_attempted"], lt_dec)
-        lt_fq, lt_err = ctx["lt_filled"], ctx["lt_err"]
-        if lt_remain > dust0:
-            lt_limit = self._lt_limit_fresh(
-                symbol, direction, lt_remain, open_slip, lt_is_ask,
-                fallback=plan["lt_limit_px"])
-            try:
-                fq, fquote, lt_err = await self.lt.ioc_order(
-                    symbol, lt_is_ask, lt_remain, lt_limit,
-                    reduce_only=False, client_idx=self.next_client_idx())
-            except Exception as e:
-                log.error("dual open lt leg error %s: %s", symbol, e)
-                fq, fquote, lt_err = 0.0, 0.0, str(e)
-            if fq > 0:
-                signed = -fq if lt_is_ask else fq
-                p["lt_fills"].append((signed, fquote / fq))
-                lt_fq += fq
-        p["hedged_qty"] = lt_fq
-        self.journal.write(
-            "dual_open_fills", symbol=symbol, pair_id=p["id"],
-            io_filled=p["io_filled_qty"], lt_send_qty=lt_qty,
-            lt_filled=lt_fq, lt_err=lt_err,
-            ws_hedge_sends=ctx["sends"],
-            ws_hedge_lt_filled=ctx["lt_filled"],
-            ws_hedge_first_send_ms=(
-                round((ctx["first_send_ts"] - started) * 1000, 1)
-                if ctx["first_send_ts"] else None),
-            io_fills=p["io_fills"], lt_fills=p["lt_fills"],
-            io_resp=str(io_resp)[:300],
-            confirm_source=self.lt.last_confirm.get("source"),
-            confirm_ms=self.lt.last_confirm.get("confirm_ms"),
-            elapsed_ms=round((time.time() - started) * 1000, 1))
-        dust = dust_tolerance(self.cfg, symbol)
-        # Delta reconcile: io excess -> hedge; Lighter excess -> trim.
-        for _ in range(2):
-            io_signed = sum(q for q, _ in p["io_fills"])
-            lt_signed = sum(q for q, _ in p["lt_fills"])
-            delta = io_signed + lt_signed  # 0 when perfectly hedged
-            if abs(delta) <= dust:
-                break
-            if (direction == "buy_io") == (delta > 0):
-                # io leg bigger: hedge the excess on Lighter
-                excess = abs(delta)
-                avg = (sum(abs(q) * px for q, px in p["io_fills"])
-                       / max(p["io_filled_qty"], 1e-12))
-                p["partial"].add(excess, avg)
-                await self.hedge_partial(p, closing=False)
-                if p["partial"].qty > dust:
-                    break  # naked HALT + retry loop already engaged
+            if isinstance(io_resp, Exception):
+                log.error("dual open io leg error %s: %s",
+                          symbol, io_resp)
+                io_resp = None
+            lt_fq, _lt_quote, lt_err = (0.0, 0.0, str(lt_res)) \
+                if isinstance(lt_res, Exception) else lt_res
+            oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
+                if io_resp is not None else (None, 0.0, None)
+            if oid:
+                p["io_oid"] = oid
+            if io_resp_filled > 0:
+                await self._wait_io_booked(
+                    p, io_resp_filled, closing=False)
+            elif io_explicit_no_fill(io_resp):
+                pass
+            elif io_resp is None:
+                await self._backfill_io_side(p, closing=False)
             else:
-                # Lighter leg bigger: reduce-only trim the excess
-                if not await self._lt_trim_excess(p, lt_signed + io_signed):
+                await self._wait_io_booked(
+                    p, qty, closing=False, timeout_s=0.5)
+            if lt_err == "fill_confirm_timeout" or lt_pending_err(lt_err):
+                # LT outcome unknown/clogged: never blind-fix on it.
+                self.journal.write(
+                    "dual_open_parallel_unknown_lt", symbol=symbol,
+                    pair_id=p["id"], io_filled=p["io_filled_qty"],
+                    io_resp=str(io_resp)[:300])
+                self.halt(f"parallel open lt unknown outcome {symbol}")
+                return False
+            # Missed/partial leg: fix the naked delta immediately,
+            # fresh book, max 5 attempts, no sleep.
+            await self._parallel_fix_open(p, open_slip)
+            lt_signed_now = sum(q for q, _ in p["lt_fills"])
+            p["hedged_qty"] = abs(lt_signed_now)
+            self.journal.write(
+                "dual_open_fills", symbol=symbol, pair_id=p["id"],
+                parallel=True, lt_sent=True,
+                io_filled=p["io_filled_qty"], lt_send_qty=lt_qty_full,
+                lt_filled=lt_fq, lt_err=lt_err,
+                ws_hedge_sends=0, ws_hedge_lt_filled=0.0,
+                ws_hedge_first_send_ms=None,
+                io_fills=p["io_fills"], lt_fills=p["lt_fills"],
+                io_resp=str(io_resp)[:300],
+                confirm_source=self.lt.last_confirm.get("source"),
+                confirm_ms=self.lt.last_confirm.get("confirm_ms"),
+                elapsed_ms=round((time.time() - started) * 1000, 1))
+            dust0 = dust_tolerance(self.cfg, symbol)
+            if p["io_filled_qty"] <= dust0 and lt_fq > dust0 and \
+                    abs(lt_signed_now) <= dust0:
+                # io missed, LT filled and was unwound flat: the
+                # round-trip PnL is realized here, journal it (the
+                # pair itself is discarded by the tail below).
+                self.journal.write(
+                    "dual_open_parallel_unwind", symbol=symbol,
+                    pair_id=p["id"], lt_filled=lt_fq,
+                    net_pnl_usd=round(pair_pnl(
+                        p["io_fills"], p["lt_fills"],
+                        p["io_fee"], p["lt_fee"]), 6),
+                    io_fills=p["io_fills"], lt_fills=p["lt_fills"],
+                    funding="unknown")
+            dust = dust0
+        else:
+            ctx = self._dual_ctx_new(
+                p, "open", qty, qty, lt_is_ask, False, direction, open_slip)
+            ctx["started"] = started
+            try:
+                io_resp = await self.hl.place_ioc(
+                    symbol, is_buy, plan["io_limit_px"], qty, False, cloid)
+            except Exception as e:
+                log.error("dual open io leg error %s: %s", symbol, e)
+                io_resp = None
+            finally:
+                p["awaiting_io_fill"] = False
+            oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
+                if io_resp is not None else (None, 0.0, None)
+            if oid:
+                p["io_oid"] = oid
+            if io_resp_filled > 0:
+                await self._wait_io_booked(p, io_resp_filled, closing=False)
+            elif io_explicit_no_fill(io_resp):
+                pass  # terminal zero-fill: abort now, no 0.5s wait
+            else:
+                # Fill may still race in via WS; give it a brief window.
+                await self._wait_io_booked(p, qty, closing=False, timeout_s=0.5)
+            await self._settle_dual_ctx(p, ctx)
+            dust0 = dust_tolerance(self.cfg, symbol)
+            if p["io_filled_qty"] <= dust0:
+                # io zero-filled: abort, Lighter never sent (no WS fill,
+                # so no push hedge could have fired).
+                self.pairs.pop(p["id"], None)
+                self.journal.write(
+                    "dual_open_aborted_io_no_fill", symbol=symbol,
+                    pair_id=p["id"], qty=qty, lt_sent=ctx["sends"] > 0,
+                    ws_hedge_sends=ctx["sends"],
+                    io_resp=str(io_resp)[:300],
+                    elapsed_ms=round((time.time() - started) * 1000, 1))
+                return False
+            # Hedge exactly the io filled qty: WS push increments may
+            # already have attempted some/all of it; send only the
+            # unattempted remainder, repriced off the fresh book.
+            lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
+            lt_qty = round_qty(p["io_filled_qty"], lt_dec)
+            lt_remain = round_qty(lt_qty - ctx["lt_attempted"], lt_dec)
+            lt_fq, lt_err = ctx["lt_filled"], ctx["lt_err"]
+            if lt_remain > dust0:
+                lt_limit = self._lt_limit_fresh(
+                    symbol, direction, lt_remain, open_slip, lt_is_ask,
+                    fallback=plan["lt_limit_px"])
+                try:
+                    fq, fquote, lt_err = await self.lt.ioc_order(
+                        symbol, lt_is_ask, lt_remain, lt_limit,
+                        reduce_only=False, client_idx=self.next_client_idx())
+                except Exception as e:
+                    log.error("dual open lt leg error %s: %s", symbol, e)
+                    fq, fquote, lt_err = 0.0, 0.0, str(e)
+                if fq > 0:
+                    signed = -fq if lt_is_ask else fq
+                    p["lt_fills"].append((signed, fquote / fq))
+                    lt_fq += fq
+            p["hedged_qty"] = lt_fq
+            self.journal.write(
+                "dual_open_fills", symbol=symbol, pair_id=p["id"],
+                io_filled=p["io_filled_qty"], lt_send_qty=lt_qty,
+                lt_filled=lt_fq, lt_err=lt_err,
+                ws_hedge_sends=ctx["sends"],
+                ws_hedge_lt_filled=ctx["lt_filled"],
+                ws_hedge_first_send_ms=(
+                    round((ctx["first_send_ts"] - started) * 1000, 1)
+                    if ctx["first_send_ts"] else None),
+                io_fills=p["io_fills"], lt_fills=p["lt_fills"],
+                io_resp=str(io_resp)[:300],
+                confirm_source=self.lt.last_confirm.get("source"),
+                confirm_ms=self.lt.last_confirm.get("confirm_ms"),
+                elapsed_ms=round((time.time() - started) * 1000, 1))
+            dust = dust_tolerance(self.cfg, symbol)
+            # Delta reconcile: io excess -> hedge; Lighter excess -> trim.
+            for _ in range(2):
+                io_signed = sum(q for q, _ in p["io_fills"])
+                lt_signed = sum(q for q, _ in p["lt_fills"])
+                delta = io_signed + lt_signed  # 0 when perfectly hedged
+                if abs(delta) <= dust:
                     break
+                if (direction == "buy_io") == (delta > 0):
+                    # io leg bigger: hedge the excess on Lighter
+                    excess = abs(delta)
+                    avg = (sum(abs(q) * px for q, px in p["io_fills"])
+                           / max(p["io_filled_qty"], 1e-12))
+                    p["partial"].add(excess, avg)
+                    await self.hedge_partial(p, closing=False)
+                    if p["partial"].qty > dust:
+                        break  # naked HALT + retry loop already engaged
+                else:
+                    # Lighter leg bigger: reduce-only trim the excess
+                    if not await self._lt_trim_excess(p, lt_signed + io_signed):
+                        break
         io_signed = sum(q for q, _ in p["io_fills"])
         lt_signed = sum(q for q, _ in p["lt_fills"])
         if abs(io_signed) <= dust and abs(lt_signed) <= dust:
             self.pairs.pop(p["id"], None)
             self.journal.write("dual_open_no_fill", symbol=symbol,
                                pair_id=p["id"])
+            return False
+        if abs(io_signed) <= dust:
+            # Naked LT leg only (fix exhausted, HALT latched):
+            # never journal a qty-0 position_open; pair stays
+            # "opening" for manual flatten + correction.
+            self.journal.write(
+                "dual_open_parallel_naked", symbol=symbol,
+                pair_id=p["id"], lt_net=lt_signed,
+                lt_fills=p["lt_fills"])
             return False
         p["qty"] = p["io_filled_qty"]
         p["hedged_qty"] = abs(lt_signed)
@@ -3006,8 +4389,10 @@ class Bot:
             direction=direction,
             qty=p["qty"], dual_taker=True,
             realized_entry_locked_bps=realized,
+            entry_dev_signed_bps=p.get("entry_dev_signed_bps"),
             io_fills=p["io_fills"], lt_fills=p["lt_fills"],
-            io_fee_usd=p["io_fee"],
+            io_fee_usd=p["io_fee"], io_px=p.get("io_px"),
+            target_position=bool(target_position_cfg(self.cfg)),
             io_filled=p["io_filled_qty"], lt_filled=abs(lt_signed))
         await self.topup_isolated_margin(p)
         return True
@@ -3032,7 +4417,10 @@ class Bot:
             self.journal.write("io_maker_cancel", symbol=p["symbol"], reason=reason)
 
     async def _dual_close(self, p, reason, qty, partial=False):
-        """Sequential io-first dual-taker close (2026-12-21 A+D).
+        """Dual-taker close. Parallel mode (dual_taker_parallel,
+        2026-12-23): both legs IOC at once, missed leg fixed
+        immediately (fresh book, max 5). Sequential io-first
+        otherwise (2026-12-21 A+D):
         io IOC goes first; if it fills zero while the Lighter leg is
         still open, abort the close WITHOUT sending Lighter, so both
         legs stay hedged (phantom exit spread = stale io quote).
@@ -3077,6 +4465,29 @@ class Bot:
         # close/reduce off a stale (phantom) quote.
         if io_send_qty > dust0 and self._age_gate_blocked(p, reason):
             return
+        # HALT/circuit gate (2026-12-24): balanced pair (both legs
+        # still open) must not close its io leg while Lighter is
+        # clogged or safety HALT latched -- that is how a 1-pair
+        # unknown outcome became a $554 naked short. A lone naked
+        # leg (only io or only LT remains) may still close itself;
+        # LT-only waits out the circuit instead of storming it.
+        blocked, breason, retry_after = self._lt_blocked()
+        if blocked and io_send_qty > dust0 and lt_send_qty > dust0:
+            self.journal.write(
+                "dual_close_blocked_halt", symbol=symbol,
+                pair_id=p.get("id"), reason=reason, blocked=breason,
+                io_send_qty=io_send_qty, lt_send_qty=lt_send_qty,
+                retry_after_s=round(retry_after, 1))
+            p["close_dual"] = False
+            p["close_deadline"] = None
+            p["state"] = "position"
+            p["close_cooldown_until"] = time.time() + max(
+                retry_after, 5.0)
+            return
+        if blocked and lt_send_qty > dust0 and io_send_qty <= dust0 \
+                and self.lt.circuit_remaining_s() > 0:
+            p["close_deadline"] = time.time() + retry_after + 1.0
+            return
         qty = max(io_send_qty, lt_send_qty)
         p["close_dual"] = True
         if not reason.endswith("_remain"):
@@ -3086,26 +4497,31 @@ class Bot:
         # Exit direction is the mirror entry direction for plan math:
         # buy_io position exits sell-io/buy-LT = "sell_io" plan.
         exit_dir = "sell_io" if direction == "buy_io" else "buy_io"
-        # Slippage bound stays fixed at config (6bp; user rejected
-        # widening/dynamic slip 2026-12-22). Age only gates/logs.
+        # Sliding io bound by current net (2026-12-24 corrected):
+        # net2->1, net3->2, net>=6->4 cap, always <=net-1.
+        # Lighter stays 3bp.
         age_ms = self._close_age_ms(symbol)
         close_slip = self.cfg.get(
             "dual_taker_close_slippage_bps",
             self.cfg.get("dual_taker_slippage_bps", 1.5))
+        net_bps_now = self.unrealized_bps(p)
+        io_slip = sliding_slip_bps(self.cfg, "close", net_bps_now)
         plan = plan_crossable(
             self.io_books[symbol], self.lt_books[symbol], exit_dir, qty,
             min_edge_bps=-1e9,  # closing must execute; plan only prices it
-            slippage_bps=close_slip)
+            slippage_bps=close_slip, io_slippage_bps=io_slip)
         io_book, lt_book = self.io_books[symbol], self.lt_books[symbol]
         is_buy = direction == "sell_io"
         if plan is not None and plan["qty"] >= qty * 0.9:
             io_limit, lt_limit = plan["io_limit_px"], plan["lt_limit_px"]
         else:
-            # Thin book: touch +/- close_slip fallback, still bounded.
+            # Thin book: touch +/- slip fallback (io sliding,
+            # Lighter close_slip), still bounded.
             io_touch = io_book.ask if is_buy else io_book.bid
             lt_touch = lt_book.bid if is_buy else lt_book.ask
             f = close_slip / 1e4
-            io_limit = io_touch * (1 + f if is_buy else 1 - f)
+            io_f = io_slip / 1e4
+            io_limit = io_touch * (1 + io_f if is_buy else 1 - io_f)
             lt_limit = lt_touch * (1 - f if is_buy else 1 + f)
         lt_is_ask = direction == "sell_io"
         # Net-position reduce-only flags (mixed-direction pairs):
@@ -3125,214 +4541,335 @@ class Bot:
             io_limit_px=io_limit, lt_limit_px=lt_limit,
             plan_avg_edge_bps=(plan or {}).get("avg_edge_bps"),
             io_age_ms=round(age_ms, 1), close_slip_bps=round(close_slip, 3),
+            io_slip_bps=round(io_slip, 3), net_bps=net_bps_now,
             agg_io=agg_io, agg_lt=agg_lt,
-            io_reduce_only=io_reduce_only, lt_reduce_only=lt_reduce_only)
+            io_reduce_only=io_reduce_only, lt_reduce_only=lt_reduce_only,
+            parallel=self._parallel_enabled())
         started = time.time()
         booked_before = p.get("close_filled_qty", 0.0)
-        io_resp = None
-        ctx = None
-        if io_send_qty > dust0:
-            ctx = self._dual_ctx_new(
-                p, "close", io_send_qty, lt_send_qty, lt_is_ask,
-                lt_reduce_only, exit_dir, close_slip,
-                booked_before=booked_before)
-            ctx["started"] = started
-            p["awaiting_io_fill"] = True
-            try:
-                io_resp = await self.hl.place_ioc(
+        if self._parallel_enabled():
+            # Parallel (2026-12-23): both close IOCs dispatched
+            # before either is awaited; no dual_ctx (WS fills only
+            # book). Missed leg -> naked delta fixed immediately,
+            # fresh book, max 5 attempts, no sleep/cooldown.
+            io_resp = None
+            lt_fq, lt_err = 0.0, None
+            tasks = []
+            io_task = lt_task = None
+            if io_send_qty > dust0:
+                p["awaiting_io_fill"] = True
+                io_task = asyncio.create_task(self.hl.place_ioc(
                     symbol, is_buy, io_limit, io_send_qty,
-                    io_reduce_only, cloid)
-            except Exception as e:
-                log.error("dual close io leg error %s: %s", symbol, e)
-                io_resp = None
-            finally:
-                p["awaiting_io_fill"] = False
-        if io_resp is not None and \
-                "Reduce only order would increase position" in str(io_resp):
-            if not io_reduce_only:
-                # We did not send reduce-only (net口径): this error
-                # cannot mean io-leg-flat. Abort with cooldown, no
-                # HALT (2026-12-22 MU mixed-direction misjudgment).
+                    io_reduce_only, cloid))
+                tasks.append(io_task)
+            if lt_send_qty > dust0:
+                lt_task = asyncio.create_task(self._lt_ioc_book(
+                    p, lt_is_ask, lt_send_qty, lt_limit,
+                    lt_reduce_only))
+                tasks.append(lt_task)
+            results = await asyncio.gather(
+                *tasks, return_exceptions=True)
+            p["awaiting_io_fill"] = False
+            ri = 0
+            if io_task is not None:
+                io_resp = results[ri]; ri += 1
+                if isinstance(io_resp, Exception):
+                    log.error("dual close io leg error %s: %s",
+                              symbol, io_resp)
+                    io_resp = None
+            if lt_task is not None:
+                lt_res = results[ri]; ri += 1
+                lt_fq, _lt_quote, lt_err = (0.0, 0.0, str(lt_res)) \
+                    if isinstance(lt_res, Exception) else lt_res
+            oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
+                if io_resp is not None else (None, 0.0, None)
+            if oid:
+                p["io_oid"] = oid
+            if io_send_qty > dust0:
+                if io_resp_filled > 0:
+                    await self._wait_io_booked(
+                        p, booked_before + io_resp_filled,
+                        closing=True)
+                elif io_explicit_no_fill(io_resp):
+                    pass
+                elif io_resp is None:
+                    await self._backfill_io_side(p, closing=True)
+                else:
+                    await self._wait_io_booked(
+                        p, p["qty"], closing=True, timeout_s=0.5)
+            if io_resp is not None and \
+                    "Reduce only order would increase position" \
+                    in str(io_resp):
+                # Venue says io flat: a close fill was missed
+                # locally. Backfill before any fix attempt; LT leg
+                # already sent in parallel, cannot abort.
                 self.journal.write(
-                    "close_reduce_only_unexpected", symbol=symbol,
-                    agg_io=agg_io, resp=str(io_resp)[:300])
+                    "close_reduce_only_flat_parallel", symbol=symbol,
+                    io_reduce_only=io_reduce_only,
+                    resp=str(io_resp)[:300])
+                await self._backfill_io_side(p, closing=True)
+            io_filled_now = (p.get("close_filled_qty", 0.0)
+                             - booked_before)
+            if io_send_qty > dust0 and lt_send_qty > dust0 and \
+                    io_filled_now <= dust0 and lt_fq <= dust0:
+                # Both legs missed: still hedged, abort to position
+                # with rejection cooldown (no naked leg).
                 p["close_dual"] = False
+                p["close_retry_count"] = 0
                 p["close_deadline"] = None
                 p["state"] = "position"
-                p["close_cooldown_until"] = time.time() + self.cfg.get(
+                cooldown_s = self.cfg.get(
                     "close_reject_cooldown_s", 5.0)
-                await self._settle_dual_ctx(p, ctx)
+                p["close_cooldown_until"] = time.time() + cooldown_s
+                self.journal.write(
+                    "dual_close_aborted_io_no_fill", symbol=symbol,
+                    reason=reason, parallel=True, lt_sent=True,
+                    io_send_qty=io_send_qty,
+                    lt_send_qty=lt_send_qty, ws_hedge_sends=0,
+                    io_resp=str(io_resp)[:300], lt_err=lt_err,
+                    io_age_ms=round(age_ms, 1),
+                    close_slip_bps=round(close_slip, 3),
+                    cooldown_s=cooldown_s,
+                    elapsed_ms=round((time.time() - started) * 1000, 1))
                 return
-            self.journal.write("close_reduce_only_flat", symbol=symbol,
-                               resp=str(io_resp)[:300])
-            self.halt(f"io leg flat but pair open {symbol}; reconciling")
-            p["close_dual"] = False
-            await self._settle_dual_ctx(p, ctx)
-            await self.reconcile_pair(p, reason="reduce_only_flat")
-            return
-        oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
-            if io_resp is not None else (None, 0.0, None)
-        if oid:
-            p["io_oid"] = oid
-        if io_send_qty > dust0:
-            if io_resp_filled > 0:
-                await self._wait_io_booked(
-                    p, booked_before + io_resp_filled, closing=True)
-            elif io_explicit_no_fill(io_resp):
-                pass  # terminal zero-fill: abort now, no 0.5s wait
+            if lt_err == "fill_confirm_timeout" or \
+                    lt_pending_err(lt_err):
+                self.journal.write(
+                    "dual_close_parallel_unknown_lt", symbol=symbol,
+                    reason=reason, io_filled_now=io_filled_now,
+                    lt_err=lt_err, io_resp=str(io_resp)[:300])
+                if io_filled_now > dust0 or lt_fq > dust0:
+                    # A leg filled: naked delta exists. HALT (which
+                    # now also blocks other pairs' io closes); do
+                    # not fix-storm the clogged channel.
+                    self.halt(
+                        f"parallel close lt unknown outcome {symbol}")
+                else:
+                    p["close_cooldown_until"] = time.time() + max(
+                        self.lt.circuit_remaining_s(), 5.0)
             else:
-                await self._wait_io_booked(p, p["qty"], closing=True,
-                                           timeout_s=0.5)
-        await self._settle_dual_ctx(p, ctx)
-        io_filled_now = p.get("close_filled_qty", 0.0) - booked_before
-        if io_send_qty > dust0 and io_filled_now <= dust0 \
-                and lt_send_qty > dust0:
-            # A: io leg zero-filled and Lighter was never sent, so
-            # both legs are still hedged. Abort back to position
-            # management; the exit signal re-evaluates next tick.
-            # Not a naked incomplete close: no retry count / HALT.
-            p["close_dual"] = False
-            p["close_retry_count"] = 0
-            p["close_deadline"] = None
-            p["state"] = "position"
-            # Rejection cooldown: 5s before this pair may retry a
-            # close/reduce (防连续挂单被拒).
-            cooldown_s = self.cfg.get("close_reject_cooldown_s", 5.0)
-            p["close_cooldown_until"] = time.time() + cooldown_s
+                io_fix, lt_fix = await self._parallel_fix_close(
+                    p, reason, partial, close_slip, is_buy)
+                io_filled_now += io_fix
+                lt_fq += lt_fix
             self.journal.write(
-                "dual_close_aborted_io_no_fill", symbol=symbol,
-                reason=reason, io_send_qty=io_send_qty,
-                lt_send_qty=lt_send_qty,
-                lt_sent=bool(ctx and ctx["sends"] > 0),
-                ws_hedge_sends=ctx["sends"] if ctx else 0,
+                "dual_close_fills", symbol=symbol, reason=reason,
+                parallel=True, lt_sent=lt_send_qty > dust0,
+                io_close_filled=p.get("close_filled_qty", 0.0),
+                io_filled_now=io_filled_now,
+                lt_send_qty=lt_send_qty, lt_filled=lt_fq,
+                lt_err=lt_err, ws_hedge_sends=0,
+                ws_hedge_lt_filled=0.0, ws_hedge_first_send_ms=None,
                 io_resp=str(io_resp)[:300],
-                io_age_ms=round(age_ms, 1),
-                close_slip_bps=round(close_slip, 3),
-                cooldown_s=cooldown_s,
+                confirm_source=self.lt.last_confirm.get("source"),
+                confirm_ms=self.lt.last_confirm.get("confirm_ms"),
                 elapsed_ms=round((time.time() - started) * 1000, 1))
-            return
-        # Size Lighter to keep the remainder balanced: full LT qty
-        # only when io closed its full remainder; io partial -> LT
-        # closes the same slice. io already flat -> full LT remainder.
-        if io_send_qty <= dust0:
-            lt_close_qty = lt_send_qty
+            dust = dust0
         else:
-            lt_close_qty = lt_send_qty - max(
-                0.0, io_send_qty - io_filled_now)
-        lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
-        lt_close_qty = round_qty(
-            max(0.0, min(lt_send_qty, lt_close_qty)), lt_dec)
-        # WS push increments may already have attempted some/all of
-        # lt_close_qty; send only the unattempted remainder.
-        lt_attempted = ctx["lt_attempted"] if ctx else 0.0
-        lt_remain = round_qty(lt_close_qty - lt_attempted, lt_dec)
-        lt_fq = ctx["lt_filled"] if ctx else 0.0
-        lt_err = ctx["lt_err"] if ctx else None
-        if lt_remain > dust0:
-            # D: reprice Lighter off the fresh book.
-            lt_limit = self._lt_limit_fresh(
-                symbol, exit_dir, lt_remain, close_slip, lt_is_ask,
-                fallback=lt_limit)
-            lt_ro_now = reduce_only_for_net(
-                self._agg_pair_net(symbol)[1],
-                -lt_remain if lt_is_ask else lt_remain, dust0)
-            try:
-                fq, fquote, lt_err = await self.lt.ioc_order(
-                    symbol, lt_is_ask, lt_remain, lt_limit,
-                    reduce_only=lt_ro_now,
-                    client_idx=self.next_client_idx())
-            except Exception as e:
-                log.error("dual close lt leg error %s: %s", symbol, e)
-                fq, fquote, lt_err = 0.0, 0.0, str(e)
-            if fq > 0:
-                signed = -fq if lt_is_ask else fq
-                p["lt_fills"].append((signed, fquote / fq))
-                lt_fq += fq
-        self.journal.write(
-            "dual_close_fills", symbol=symbol, reason=reason,
-            io_close_filled=p.get("close_filled_qty", 0.0),
-            io_filled_now=io_filled_now, lt_send_qty=lt_close_qty,
-            lt_filled=lt_fq, lt_err=lt_err,
-            ws_hedge_sends=ctx["sends"] if ctx else 0,
-            ws_hedge_lt_filled=ctx["lt_filled"] if ctx else 0.0,
-            ws_hedge_first_send_ms=(
-                round((ctx["first_send_ts"] - started) * 1000, 1)
-                if ctx and ctx["first_send_ts"] else None),
-            io_resp=str(io_resp)[:300],
-            confirm_source=self.lt.last_confirm.get("source"),
-            confirm_ms=self.lt.last_confirm.get("confirm_ms"),
-            elapsed_ms=round((time.time() - started) * 1000, 1))
-        dust = dust_tolerance(self.cfg, symbol)
-        for _ in range(2):
-            io_net = sum(q for q, _ in p["io_fills"])
-            lt_net = sum(q for q, _ in p["lt_fills"])
-            if abs(io_net) <= dust and abs(lt_net) <= dust:
-                break
-            if partial and abs(io_net + lt_net) <= dust and abs(io_net) > dust:
-                break  # ladder reduce done; remainder stays as position
-            if abs(io_net + lt_net) <= dust and abs(io_net) > dust:
-                # Both legs partially closed equally: dual-close the
-                # remainder now (bounded rounds, then retry backoff).
-                rounds = p.get("dual_close_rounds", 0) + 1
-                p["dual_close_rounds"] = rounds
-                if rounds <= 2:
-                    await self._dual_close(p, reason + "_remain",
-                                           abs(io_net))
-                    return
-                break
-            if abs(io_net) > dust and abs(lt_net) <= dust + abs(io_net) \
-                    and (io_net + lt_net) * (1 if direction == "buy_io"
-                                             else -1) > dust:
-                # io still open, Lighter already closed past it:
-                # extra io IOC for the remaining io qty.
-                remain = round_qty(
-                    abs(io_net), symbol_qty_decimals(self.cfg, symbol)[0])
-                # D: fresh book, never the pre-send snapshot.
-                fresh_io = self.io_books[symbol]
-                touch = fresh_io.ask if is_buy else fresh_io.bid
-                f = close_slip / 1e4
-                px = touch * (1 + f if is_buy else 1 - f)
-                cloid2 = "0x" + hashlib.md5(
-                    f"dualclose2{time.time()}{symbol}".encode()).hexdigest()
-                io_ro_now = reduce_only_for_net(
-                    self._agg_pair_net(symbol)[0],
-                    remain if is_buy else -remain, dust)
+            io_resp = None
+            ctx = None
+            if io_send_qty > dust0:
+                ctx = self._dual_ctx_new(
+                    p, "close", io_send_qty, lt_send_qty, lt_is_ask,
+                    lt_reduce_only, exit_dir, close_slip,
+                    booked_before=booked_before)
+                ctx["started"] = started
                 p["awaiting_io_fill"] = True
                 try:
-                    resp2 = await self.hl.place_ioc(
-                        symbol, is_buy, px, remain, io_ro_now, cloid2)
+                    io_resp = await self.hl.place_ioc(
+                        symbol, is_buy, io_limit, io_send_qty,
+                        io_reduce_only, cloid)
+                except Exception as e:
+                    log.error("dual close io leg error %s: %s", symbol, e)
+                    io_resp = None
                 finally:
                     p["awaiting_io_fill"] = False
-                _, filled2, _ = self._extract_ioc(resp2)
-                self.journal.write(
-                    "dual_close_io_topup", symbol=symbol, qty=remain,
-                    limit_px=px, filled=filled2,
-                    io_resp=str(resp2)[:300])
-                if filled2 > 0:
+            if io_resp is not None and \
+                    "Reduce only order would increase position" in str(io_resp):
+                if not io_reduce_only:
+                    # We did not send reduce-only (net口径): this error
+                    # cannot mean io-leg-flat. Abort with cooldown, no
+                    # HALT (2026-12-22 MU mixed-direction misjudgment).
+                    self.journal.write(
+                        "close_reduce_only_unexpected", symbol=symbol,
+                        agg_io=agg_io, resp=str(io_resp)[:300])
+                    p["close_dual"] = False
+                    p["close_deadline"] = None
+                    p["state"] = "position"
+                    p["close_cooldown_until"] = time.time() + self.cfg.get(
+                        "close_reject_cooldown_s", 5.0)
+                    await self._settle_dual_ctx(p, ctx)
+                    return
+                self.journal.write("close_reduce_only_flat", symbol=symbol,
+                                   resp=str(io_resp)[:300])
+                self.halt(f"io leg flat but pair open {symbol}; reconciling")
+                p["close_dual"] = False
+                await self._settle_dual_ctx(p, ctx)
+                await self.reconcile_pair(p, reason="reduce_only_flat")
+                return
+            oid, io_resp_filled, _ = self._extract_ioc(io_resp) \
+                if io_resp is not None else (None, 0.0, None)
+            if oid:
+                p["io_oid"] = oid
+            if io_send_qty > dust0:
+                if io_resp_filled > 0:
                     await self._wait_io_booked(
-                        p, p.get("close_filled_qty", 0.0) + filled2,
-                        closing=True)
+                        p, booked_before + io_resp_filled, closing=True)
+                elif io_explicit_no_fill(io_resp):
+                    pass  # terminal zero-fill: abort now, no 0.5s wait
                 else:
-                    break
-            elif abs(lt_net + io_net) > dust and abs(io_net) <= dust:
-                # io flat, Lighter excess remains: trim reduce-only
-                # (capped at aggregate; no progress -> stop, bounded
-                # retry/HALT below handles it, never loop).
-                before = lt_net
-                if not await self._lt_trim_excess(p, lt_net):
-                    break
-                if abs(sum(q for q, _ in p["lt_fills"]) - before) <= dust:
-                    break
+                    await self._wait_io_booked(p, p["qty"], closing=True,
+                                               timeout_s=0.5)
+            await self._settle_dual_ctx(p, ctx)
+            io_filled_now = p.get("close_filled_qty", 0.0) - booked_before
+            if io_send_qty > dust0 and io_filled_now <= dust0 \
+                    and lt_send_qty > dust0:
+                # A: io leg zero-filled and Lighter was never sent, so
+                # both legs are still hedged. Abort back to position
+                # management; the exit signal re-evaluates next tick.
+                # Not a naked incomplete close: no retry count / HALT.
+                p["close_dual"] = False
+                p["close_retry_count"] = 0
+                p["close_deadline"] = None
+                p["state"] = "position"
+                # Rejection cooldown: 5s before this pair may retry a
+                # close/reduce (防连续挂单被拒).
+                cooldown_s = self.cfg.get("close_reject_cooldown_s", 5.0)
+                p["close_cooldown_until"] = time.time() + cooldown_s
+                self.journal.write(
+                    "dual_close_aborted_io_no_fill", symbol=symbol,
+                    reason=reason, io_send_qty=io_send_qty,
+                    lt_send_qty=lt_send_qty,
+                    lt_sent=bool(ctx and ctx["sends"] > 0),
+                    ws_hedge_sends=ctx["sends"] if ctx else 0,
+                    io_resp=str(io_resp)[:300],
+                    io_age_ms=round(age_ms, 1),
+                    close_slip_bps=round(close_slip, 3),
+                    cooldown_s=cooldown_s,
+                    elapsed_ms=round((time.time() - started) * 1000, 1))
+                return
+            # Size Lighter to keep the remainder balanced: full LT qty
+            # only when io closed its full remainder; io partial -> LT
+            # closes the same slice. io already flat -> full LT remainder.
+            if io_send_qty <= dust0:
+                lt_close_qty = lt_send_qty
             else:
-                # Lighter close shortfall vs io closed: hedge the rest.
-                shortfall = abs(io_net + lt_net)
-                avg = (sum(abs(q) * px for q, px in p["io_fills"]
-                           if (q > 0) != (direction == "buy_io"))
-                       / max(p.get("close_filled_qty", 0.0), 1e-12))
-                p["partial"].add(shortfall, avg or io_limit)
-                await self.hedge_partial(p, closing=True)
-                if p["partial"].qty > dust:
+                lt_close_qty = lt_send_qty - max(
+                    0.0, io_send_qty - io_filled_now)
+            lt_dec = symbol_qty_decimals(self.cfg, symbol)[1]
+            lt_close_qty = round_qty(
+                max(0.0, min(lt_send_qty, lt_close_qty)), lt_dec)
+            # WS push increments may already have attempted some/all of
+            # lt_close_qty; send only the unattempted remainder.
+            lt_attempted = ctx["lt_attempted"] if ctx else 0.0
+            lt_remain = round_qty(lt_close_qty - lt_attempted, lt_dec)
+            lt_fq = ctx["lt_filled"] if ctx else 0.0
+            lt_err = ctx["lt_err"] if ctx else None
+            if lt_remain > dust0:
+                # D: reprice Lighter off the fresh book.
+                lt_limit = self._lt_limit_fresh(
+                    symbol, exit_dir, lt_remain, close_slip, lt_is_ask,
+                    fallback=lt_limit)
+                lt_ro_now = reduce_only_for_net(
+                    self._agg_pair_net(symbol)[1],
+                    -lt_remain if lt_is_ask else lt_remain, dust0)
+                try:
+                    fq, fquote, lt_err = await self.lt.ioc_order(
+                        symbol, lt_is_ask, lt_remain, lt_limit,
+                        reduce_only=lt_ro_now,
+                        client_idx=self.next_client_idx())
+                except Exception as e:
+                    log.error("dual close lt leg error %s: %s", symbol, e)
+                    fq, fquote, lt_err = 0.0, 0.0, str(e)
+                if fq > 0:
+                    signed = -fq if lt_is_ask else fq
+                    p["lt_fills"].append((signed, fquote / fq))
+                    lt_fq += fq
+            self.journal.write(
+                "dual_close_fills", symbol=symbol, reason=reason,
+                io_close_filled=p.get("close_filled_qty", 0.0),
+                io_filled_now=io_filled_now, lt_send_qty=lt_close_qty,
+                lt_filled=lt_fq, lt_err=lt_err,
+                ws_hedge_sends=ctx["sends"] if ctx else 0,
+                ws_hedge_lt_filled=ctx["lt_filled"] if ctx else 0.0,
+                ws_hedge_first_send_ms=(
+                    round((ctx["first_send_ts"] - started) * 1000, 1)
+                    if ctx and ctx["first_send_ts"] else None),
+                io_resp=str(io_resp)[:300],
+                confirm_source=self.lt.last_confirm.get("source"),
+                confirm_ms=self.lt.last_confirm.get("confirm_ms"),
+                elapsed_ms=round((time.time() - started) * 1000, 1))
+            dust = dust_tolerance(self.cfg, symbol)
+            for _ in range(2):
+                io_net = sum(q for q, _ in p["io_fills"])
+                lt_net = sum(q for q, _ in p["lt_fills"])
+                if abs(io_net) <= dust and abs(lt_net) <= dust:
                     break
+                if partial and abs(io_net + lt_net) <= dust and abs(io_net) > dust:
+                    break  # ladder reduce done; remainder stays as position
+                if abs(io_net + lt_net) <= dust and abs(io_net) > dust:
+                    # Both legs partially closed equally: dual-close the
+                    # remainder now (bounded rounds, then retry backoff).
+                    rounds = p.get("dual_close_rounds", 0) + 1
+                    p["dual_close_rounds"] = rounds
+                    if rounds <= 2:
+                        await self._dual_close(p, reason + "_remain",
+                                               abs(io_net))
+                        return
+                    break
+                if abs(io_net) > dust and abs(lt_net) <= dust + abs(io_net) \
+                        and (io_net + lt_net) * (1 if direction == "buy_io"
+                                                 else -1) > dust:
+                    # io still open, Lighter already closed past it:
+                    # extra io IOC for the remaining io qty.
+                    remain = round_qty(
+                        abs(io_net), symbol_qty_decimals(self.cfg, symbol)[0])
+                    # D: fresh book, never the pre-send snapshot.
+                    fresh_io = self.io_books[symbol]
+                    touch = fresh_io.ask if is_buy else fresh_io.bid
+                    f = io_slip / 1e4
+                    px = touch * (1 + f if is_buy else 1 - f)
+                    cloid2 = "0x" + hashlib.md5(
+                        f"dualclose2{time.time()}{symbol}".encode()).hexdigest()
+                    io_ro_now = reduce_only_for_net(
+                        self._agg_pair_net(symbol)[0],
+                        remain if is_buy else -remain, dust)
+                    p["awaiting_io_fill"] = True
+                    try:
+                        resp2 = await self.hl.place_ioc(
+                            symbol, is_buy, px, remain, io_ro_now, cloid2)
+                    finally:
+                        p["awaiting_io_fill"] = False
+                    _, filled2, _ = self._extract_ioc(resp2)
+                    self.journal.write(
+                        "dual_close_io_topup", symbol=symbol, qty=remain,
+                        limit_px=px, filled=filled2,
+                        io_resp=str(resp2)[:300])
+                    if filled2 > 0:
+                        await self._wait_io_booked(
+                            p, p.get("close_filled_qty", 0.0) + filled2,
+                            closing=True)
+                    else:
+                        break
+                elif abs(lt_net + io_net) > dust and abs(io_net) <= dust:
+                    # io flat, Lighter excess remains: trim reduce-only
+                    # (capped at aggregate; no progress -> stop, bounded
+                    # retry/HALT below handles it, never loop).
+                    before = lt_net
+                    if not await self._lt_trim_excess(p, lt_net):
+                        break
+                    if abs(sum(q for q, _ in p["lt_fills"]) - before) <= dust:
+                        break
+                else:
+                    # Lighter close shortfall vs io closed: hedge the rest.
+                    shortfall = abs(io_net + lt_net)
+                    avg = (sum(abs(q) * px for q, px in p["io_fills"]
+                               if (q > 0) != (direction == "buy_io"))
+                           / max(p.get("close_filled_qty", 0.0), 1e-12))
+                    p["partial"].add(shortfall, avg or io_limit)
+                    await self.hedge_partial(p, closing=True)
+                    if p["partial"].qty > dust:
+                        break
         io_net = sum(q for q, _ in p["io_fills"])
         lt_net = sum(q for q, _ in p["lt_fills"])
         if abs(io_net) <= dust and abs(lt_net) <= dust:
@@ -3370,7 +4907,8 @@ class Bot:
         # naked leg must not wait out a 30s backoff.
         n = p.get("close_retry_count", 0) + 1
         p["close_retry_count"] = n
-        delay = close_retry_delay(n)
+        delay = max(close_retry_delay(n),
+                    self.lt.circuit_remaining_s() + 1.0)
         p["close_deadline"] = time.time() + delay
         self.journal.write("dual_close_incomplete", symbol=symbol,
                            io_net=io_net, lt_net=lt_net, try_count=n,
@@ -3489,8 +5027,8 @@ class Bot:
         if p.get("close_px") and abs(px - p["close_px"]) <= 1e-9:
             p["close_last_reprice_ts"] = now
             return False
-        if self._close_age_ms(symbol) > self.cfg.get(
-                "close_age_gate_ms", 400.0):
+        _age_gate = self.cfg.get("close_age_gate_ms", 400.0)
+        if _age_gate and self._close_age_ms(symbol) > _age_gate:
             # Stale quote: keep resting maker, do not cancel/replace
             # off a phantom price; next fresh frame reprices.
             p["close_last_reprice_ts"] = now
@@ -3699,20 +5237,43 @@ class Bot:
                     not p.get("hedge_retry_running"):
                 asyncio.create_task(self.hedge_retry_loop(p, closing=True))
             return False
-        net = pair_pnl(p["io_fills"], p["lt_fills"], p["io_fee"], p["lt_fee"]) \
-            - p.get("ladder_booked_pnl", 0.0)
+        # net_pnl_usd stays the close-step increment only (realized_pnl
+        # sums pair_closed + ladder_reduce, so it must not double-count
+        # booked reductions). whole_pair_net_pnl_usd is the true pair
+        # total for TG push: close step + prior ladder_reduce booked.
+        # 2026-12-23 ANTH: close step -$1.1698 after +$1.2126 booked
+        # reduce pushed as a $1.17 loss; whole pair was +$0.0428.
+        ladder_booked = p.get("ladder_booked_pnl", 0.0)
+        whole_net = pair_pnl(p["io_fills"], p["lt_fills"],
+                             p["io_fee"], p["lt_fee"])
+        net = whole_net - ladder_booked
         self.journal.write("pair_closed", symbol=p["symbol"],
                            pair_id=p.get("id"),
                            direction=p["direction"], reason=reason,
                            net_pnl_usd=round(net, 6),
+                           ladder_booked_pnl_usd=round(ladder_booked, 6),
+                           whole_pair_net_pnl_usd=round(whole_net, 6),
                            io_fills=p["io_fills"], lt_fills=p["lt_fills"],
-                           io_fee_usd=p["io_fee"], funding="unknown")
+                           io_fee_usd=p["io_fee"], funding="unknown",
+                           target_position=bool(
+                               target_position_cfg(self.cfg)))
         total, today = self.journal.realized_pnl()
         if today <= -self.cfg["daily_loss_halt_usd"]:
             self.halt(f"daily loss {today:.2f}")
         if total <= -self.cfg["cumulative_loss_halt_usd"]:
             self.halt(f"cumulative loss {total:.2f}")
         self.pairs.pop(p.get("id"), None)
+        if target_position_cfg(self.cfg) and not any(
+                q["symbol"] == p["symbol"] and q["state"] in
+                ("maker", "opening", "position", "closing")
+                for q in self.pairs.values()):
+            stats = round_stats_from_journal(
+                self.journal.rows() if hasattr(self.journal, "rows")
+                else [], p["symbol"],
+                datetime.now(CST).isoformat())
+            self.journal.write("round_closed", symbol=p["symbol"],
+                               direction=p["direction"],
+                               funding="unknown", **stats)
         return True
 
     def unrealized_bps(self, p):
@@ -3775,10 +5336,34 @@ class Bot:
                                 key="collective_jump",
                                 repeat_is_new=True)
                     if det.accepted:
+                        _tau = deviation_ema_tau_s(self.cfg)
+                        if _tau:
+                            _mean = self.basis_series[s].mean(
+                                now, self.cfg["basis_mean_window_s"])
+                            if _mean is not None:
+                                _prev_ts = getattr(
+                                    self, "dev_ema_ts", {}).get(s)
+                                _dt = 1.0 if not _prev_ts else \
+                                    now - _prev_ts
+                                self.dev_ema[s] = ema_deviation_update(
+                                    self.dev_ema.get(s),
+                                    sp["basis_bps"] - _mean, _tau, _dt)
+                                self.dev_ema_ts[s] = now
                         self.basis_series[s].add(now, sp["basis_bps"])
                         best_entry = max(sp["buy_io"]["entry"],
                                          sp["sell_io"]["entry"])
                         self.rt_series[s].add(now, best_entry)
+        # Snapshot for restart-resume (see BASIS_SERIES_FILE). Failure
+        # only costs the next restart its warmup; never break trading.
+        if now - self._last_series_persist >= BASIS_PERSIST_INTERVAL_S:
+            self._last_series_persist = now
+            try:
+                dump_basis_series(
+                    os.path.join(BASE, BASIS_SERIES_FILE),
+                    self.basis_series, now,
+                    self.cfg["basis_mean_window_s"])
+            except Exception as e:
+                log.warning("basis series persist failed: %s", e)
 
     async def tick_loop(self):
         """Push-triggered evaluation (2026-12-21, user approved):
@@ -3844,7 +5429,8 @@ class Bot:
                 continue
             direction, info = entry_decision(
                 s, self.cfg["symbols"][s], sp, self.basis_series[s],
-                self.rt_series[s], now, self.cfg)
+                self.rt_series[s], now, self.cfg,
+                ema_dev_bps=getattr(self, "dev_ema", {}).get(s))
             self.last_signal_log[s] = now
             log.info("dry %s basis=%+.2f rt_buy=%.2f rt_sell=%.2f decision=%s %s",
                      s, sp["basis_bps"], sp["buy_io"]["roundtrip"],
@@ -3854,6 +5440,9 @@ class Bot:
 
     async def tick_live(self, now):
         cfg = self.cfg
+        # Spike breaker first: a needle seen this tick must block
+        # this same tick's normal opens/closes/reduces.
+        self._update_spike_breakers(now)
         stale = [s for s in self.symbols
                  if self.io_books[s].age(now) > cfg["book_stale_halt_s"]
                  or self.lt_books[s].age(now) > cfg["book_stale_halt_s"]]
@@ -3873,8 +5462,8 @@ class Bot:
             else:
                 self.stale_since_by_symbol.pop(s, None)
         # Feed-wide stale (majority of symbols): global market halt.
-        majority_stale = len(stale) * 2 > len(self.symbols)
-        if majority_stale:
+        feed_majority_stale = majority_stale(stale, self.symbols)
+        if feed_majority_stale:
             if self.stale_since is None:
                 self.stale_since = now
                 log.warning("stale book %s (majority); pausing new opens, "
@@ -3888,7 +5477,7 @@ class Bot:
         # Auto-recovery: cooldown elapsed + books fresh again (a fresh
         # basis jump during a symbol cooldown would have reset its timer).
         self.maybe_recover_market_halt(
-            now, market_ok=not majority_stale,
+            now, market_ok=not feed_majority_stale,
             ok_symbols=[s for s in self.symbols if s not in stale])
         # US open/close window: no new opens, pull opening makers;
         # position/closing pairs exit normally below.
@@ -3914,6 +5503,7 @@ class Bot:
                     await self.start_close(p, "close_retry", taker=True)
                 elif close_maker_reprice_due(p, now, cfg):
                     await self.reprice_close_maker(p, now)
+        await self._target_rebalance_reduce(now)
         # open new pairs up to max_pairs total / max_pairs_per_symbol
         # per symbol; a stale/paused symbol only blocks itself
         if no_open:
@@ -3924,7 +5514,13 @@ class Bot:
         if not lad.get("enabled") and \
                 pairs_slots(self.pairs) >= cfg.get("max_pairs", 3):
             return
-        if lad.get("enabled") and total_exposure_usd(self.pairs, cfg) \
+        tf = target_formula(cfg)
+        if tf:
+            if total_exposure_usd(self.pairs, cfg) \
+                    + float(tf.get("min_order_usd", 100.0)) > \
+                    float(tf.get("max_exposure_usd", 1500.0)) + 1e-9:
+                return
+        elif lad.get("enabled") and total_exposure_usd(self.pairs, cfg) \
                 + cfg.get("notional_usd", 100.0) > \
                 lad.get("max_exposure_usd", 1500.0) + 1e-9:
             return
@@ -3940,7 +5536,9 @@ class Bot:
             if not trade_enabled(cfg, s):
                 continue
             if not can_open_symbol(cfg, self.pairs, s) \
-                    or self.halts.symbol_paused(s):
+                    or self.halts.symbol_paused(s) \
+                    or self.spike_paused(s, now) \
+                    or self.bad_entry_cooldown_remaining(s, now) > 0:
                 continue
             if self.io_books[s].age(now) > cfg["book_stale_no_open_s"] or \
                     self.lt_books[s].age(now) > cfg["book_stale_no_open_s"]:
@@ -3951,20 +5549,77 @@ class Bot:
                                 cfg["notional_usd"])
             direction, info = entry_decision(
                 s, cfg["symbols"][s], sp, self.basis_series[s],
-                self.rt_series[s], now, cfg)
+                self.rt_series[s], now, cfg,
+                ema_dev_bps=getattr(self, "dev_ema", {}).get(s))
             if not direction:
                 continue
-            if lad.get("enabled"):
+            if tf:
                 dev_abs = abs(info.get("basis_deviation_bps") or 0.0)
+                # stop-add stays on RAW deviation: EMA dev never
+                # reaches 16bp, a raw needle that wide must not add.
+                dev_raw_abs = abs(info.get(
+                    "basis_deviation_raw_bps",
+                    info.get("basis_deviation_bps")) or 0.0)
                 stop_add = lad.get("stop_add_deviation_bps", 16.0)
-                if dev_abs >= stop_add:
+                if dev_raw_abs >= stop_add:
+                    last = getattr(self, "_ladder_warn_ts", {})
+                    if now - last.get(s, 0) > 300:
+                        last[s] = now; self._ladder_warn_ts = last
+                        log.warning("target stop-add %s dev %.2fbp >= %s",
+                                    s, dev_raw_abs, stop_add)
+                        self.journal.write("ladder_stop_add", symbol=s,
+                                           deviation_bps=round(dev_raw_abs, 2))
+                    continue
+                last_open = getattr(self, "_target_last_open", {})
+                _tp = target_position_cfg(cfg)
+                if now - last_open.get(s, 0) < float(
+                        (_tp or {}).get("add_cooldown_s",
+                        (_tp or tf).get("cooldown_s",
+                                        tf.get("open_cooldown_s", 30.0)))):
+                    continue
+                # Opposite-direction position in same symbol: do not
+                # open against it (netting would corrupt pair books).
+                if any(q["symbol"] == s
+                       and q.get("direction") != direction
+                       and q["state"] in ("maker", "opening",
+                                          "position", "closing")
+                       for q in self.pairs.values()):
+                    continue
+                # Net-profit exit in progress: while a held lot's
+                # fee-inclusive net >= exit start, reductions own
+                # the symbol; adding would churn against them.
+                _tp_net = target_position_cfg(cfg) or {}
+                _net_start = _tp_net.get("exit_net_start_bps")
+                if _net_start is not None and any(
+                        q["symbol"] == s and q["state"] == "position"
+                        and (self.unrealized_bps(q) or -999.0)
+                        >= float(_net_start)
+                        for q in self.pairs.values()):
+                    continue
+                if not concentration_ok(cfg, self.pairs, s, dev_abs):
+                    continue
+                order_usd = target_order_usd(
+                    cfg, self.pairs, s, direction, dev_abs)
+                if not order_usd:
+                    continue
+                info["order_usd"] = order_usd
+                info["target_usd"] = target_entry_usd(cfg, dev_abs, s)
+            elif lad.get("enabled"):
+                dev_abs = abs(info.get("basis_deviation_bps") or 0.0)
+                # stop-add stays on RAW deviation: EMA dev never
+                # reaches 16bp, a raw needle that wide must not add.
+                dev_raw_abs = abs(info.get(
+                    "basis_deviation_raw_bps",
+                    info.get("basis_deviation_bps")) or 0.0)
+                stop_add = lad.get("stop_add_deviation_bps", 16.0)
+                if dev_raw_abs >= stop_add:
                     last = getattr(self, "_ladder_warn_ts", {})
                     if now - last.get(s, 0) > 300:
                         last[s] = now; self._ladder_warn_ts = last
                         log.warning("ladder stop-add %s dev %.2fbp >= %s",
-                                    s, dev_abs, stop_add)
+                                    s, dev_raw_abs, stop_add)
                         self.journal.write("ladder_stop_add", symbol=s,
-                                           deviation_bps=round(dev_abs, 2))
+                                           deviation_bps=round(dev_raw_abs, 2))
                     continue
                 ths = ladder_thresholds(cfg, s)
                 if ths:
@@ -3981,11 +5636,158 @@ class Bot:
                 continue
             if direction == "sell_io" and adverse < -cfg["max_adverse_funding_bps_per_hour"]:
                 continue
-            await self.try_open(s, direction, info)
+            if target_position_cfg(cfg):
+                self.journal.write(
+                    "target_rebalance", symbol=s, direction=direction,
+                    action="add",
+                    deviation_bps=round(abs(info.get(
+                        "basis_deviation_bps") or 0.0), 3),
+                    deviation_raw_bps=round(abs(info.get(
+                        "basis_deviation_raw_bps") or 0.0), 3),
+                    target_usd=round(info.get("target_usd") or 0.0, 2),
+                    current_usd=round(net_exposure_usd(
+                        self.pairs, cfg, s, direction), 2),
+                    order_usd=round(info.get("order_usd") or 0.0, 2))
+            opened = await self.try_open(s, direction, info)
+            if opened and tf:
+                last_open = getattr(self, "_target_last_open", {})
+                last_open[s] = now
+                self._target_last_open = last_open
+
+    async def _target_rebalance_reduce(self, now):
+        """Aggregate target-position reduce: per symbol, target from
+        fee-inclusive net sliding 0.5-3bp of round peak (bad-lock/
+        dividend forced -> target 0; opposite deviation + net>=0.5
+        -> target 0 full clear, opposite + net<0.5/unknown holds);
+        current net exposure above
+        target by >$50 reduces oldest lot first, <=$400, separate
+        5s/symbol reduce cooldown (not blocked by
+        the 30s add cooldown). Runs during blackout/halt/
+        loss-limit (exits continue); spike breaker blocks."""
+        cfg = self.cfg
+        tp = target_position_cfg(cfg)
+        if not tp:
+            return
+        for s in self.symbols:
+            if not trade_enabled(cfg, s) or self.spike_paused(s, now):
+                continue
+            lots = [q for q in self.pairs.values()
+                    if q["symbol"] == s and q["state"] == "position"
+                    and q["partial"].qty <= 0
+                    and now >= q.get("close_cooldown_until", 0.0)]
+            if not lots:
+                getattr(self, "_target_peak_usd", {}).pop(s, None)
+                continue
+            if any(q["symbol"] == s and q["state"] in
+                   ("maker", "opening", "closing")
+                   for q in self.pairs.values()):
+                continue
+            last = getattr(self, "_target_last_reduce", {})
+            if now - last.get(s, 0) < float(
+                    tp.get("reduce_cooldown_s",
+                           tp.get("cooldown_s", 5.0))):
+                continue
+            sp = locked_spreads(self.io_books[s], self.lt_books[s],
+                                cfg["notional_usd"])
+            if not sp:
+                continue
+            mean = self.basis_series[s].mean(
+                now, cfg["basis_mean_window_s"])
+            if mean is None:
+                continue
+            dev_raw = sp["basis_bps"] - mean
+            _ema = getattr(self, "dev_ema", {}).get(s)
+            dev = _ema if (deviation_ema_tau_s(cfg)
+                           and _ema is not None) else dev_raw
+            direction = lots[0]["direction"]
+            signed = dev if direction == "buy_io" else -dev
+            current = net_exposure_usd(self.pairs, cfg, s, direction)
+            # Round peak exposure: net sliding remain is a fraction
+            # of peak (not current, which would shrink geometrically
+            # every tick). Restart recovers peak=current.
+            peaks = getattr(self, "_target_peak_usd", None)
+            if peaks is None:
+                peaks = {}; self._target_peak_usd = peaks
+            peak = max(float(peaks.get(s) or 0.0), current)
+            peaks[s] = peak
+            lots.sort(key=lambda q: q.get("position_ts") or 0)
+            p = lots[0]
+            realized_entry = realized_entry_locked_bps(
+                p["direction"], p["io_fills"], p["lt_fills"])
+            forced = ((realized_entry is not None and realized_entry
+                       < cfg.get("bad_entry_exit_bps", -2.0))
+                      or in_dividend_window(s, cfg,
+                                            datetime.now(CST)))
+            net_bps = self.unrealized_bps(p)
+            # Exit = net-profit sliding 0.5-3bp of round peak
+            # (2026-12-25). Deviation flipped opposite the round
+            # direction + fee-inclusive net>=0.5 targets 0 (full
+            # clear in <=$400 pieces); opposite with net<0.5 or
+            # unknown holds. Bad-lock/dividend forced clears remain.
+            opposite_clear = opposite_deviation_net_clear(
+                cfg, signed, net_bps)
+            if forced or opposite_clear:
+                target = 0.0
+            else:
+                target = target_net_exit_usd(cfg, peak, net_bps)
+                if target is None:
+                    target = peak
+            reb = target_rebalance_usd(cfg, current, target or 0.0)
+            if reb >= 0:
+                continue
+            reduce_usd = -reb
+            if not target_reduce_net_gate_ok(cfg, net_bps, signed,
+                                             forced=forced):
+                continue
+            mid = self.io_books[s].mid or p.get("io_px")
+            if not mid:
+                continue
+            reason = (f"target_rebalance dev {signed:+.2f}bp "
+                      f"net {net_bps if net_bps is None else round(net_bps, 2)}bp "
+                      f"target ${target:.0f} current ${current:.0f} "
+                      f"reduce ${reduce_usd:.0f}"
+                      + (" opposite_net_clear" if opposite_clear
+                         and not forced else ""))
+            last[s] = now; self._target_last_reduce = last
+            self.journal.write("target_rebalance", symbol=s,
+                               direction=direction, action="reduce",
+                               deviation_bps=round(signed, 3),
+                               deviation_raw_bps=round(
+                                   dev_raw if direction == "buy_io"
+                                   else -dev_raw, 3),
+                               target_usd=round(target or 0.0, 2),
+                               current_usd=round(current, 2),
+                               peak_usd=round(peak, 2),
+                               net_bps=(None if net_bps is None
+                                        else round(net_bps, 3)),
+                               opposite_net_clear=bool(
+                                   opposite_clear and not forced),
+                               order_usd=round(reduce_usd, 2))
+            if reduce_usd >= pair_exposure_usd(p, cfg) - 5:
+                await self.start_close(p, reason, taker=False)
+            else:
+                qty = round_qty(reduce_usd / mid,
+                                symbol_qty_decimals(cfg, s)[0])
+                qty = min(qty, p["qty"])
+                if qty <= dust_tolerance(cfg, s):
+                    continue
+                self.journal.write("close_start", symbol=s,
+                                   reason=reason, taker=False)
+                p["state"] = "closing"
+                p["close_reason"] = "target_reduce"
+                p["close_filled_qty"] = 0.0
+                await self._dual_close(p, reason, qty, partial=True)
 
     async def tick_maker(self, p, now):
         cfg = self.cfg
         s = p["symbol"]
+        if self.spike_paused(s, now) and not p.get("halt_cancelled"):
+            # Opening maker must not sit through a deviation needle
+            # and fill into it; pull it like a symbol pause does.
+            p["halt_cancelled"] = True
+            await self.cancel_io_maker(p, f"spike_breaker {s}")
+            await self.after_maker_cancel(p)
+            return
         if self.halts.halted_for(s) and not p.get("halt_cancelled"):
             # Global halt, or this symbol paused (basis jump/stale): pull
             # this maker instead of repricing it; settle any partial fill
@@ -4047,13 +5849,92 @@ class Bot:
         Count of completed reductions picks the tier, so the same
         net level never reduces twice."""
         lad = self.cfg.get("ladder") or {}
-        tiers = lad.get("reduce_net_tiers_bps") or [1.0, 2.0, 3.0]
+        el = exit_ladder_params(self.cfg, p["symbol"])
+        tiers = el[0] if el else (
+            lad.get("reduce_net_tiers_bps") or [1.0, 2.0, 3.0])
         count = int(p.get("ladder_reduce_count")
                     or (1 if p.get("ladder_reduced") else 0))
         return float(tiers[min(count, len(tiers) - 1)])
 
+    def _signed_deviation_bps(self, p, sp, now):
+        """Current signed deviation in entry direction (positive =
+        still widened vs 4h mean); None if mean/book unavailable."""
+        if not sp:
+            return None
+        mean = self.basis_series[p["symbol"]].mean(
+            now, self.cfg["basis_mean_window_s"])
+        if mean is None:
+            return None
+        dev = sp["basis_bps"] - mean
+        _ema = getattr(self, "dev_ema", {}).get(p["symbol"])
+        if deviation_ema_tau_s(self.cfg) and _ema is not None:
+            dev = _ema
+        return dev if p["direction"] == "buy_io" else -dev
+
+    def _target_reduce_qty(self, p, net_bps, dev_signed_bps=None):
+        """Qty to reduce so remain hits sliding-exit target; 0 if
+        below min order (full clear handled separately). NVDA/ANTH
+        deviation exit additionally requires net>=1bp to send."""
+        tf = target_formula(self.cfg)
+        if not tf or net_bps is None:
+            return 0.0
+        el = exit_ladder_params(self.cfg, p["symbol"])
+        if el is not None:
+            # SNDK net-tier ladder: one fixed $150 tranche per tier.
+            mid = self.io_books[p["symbol"]].mid or p.get("io_px")
+            if not mid:
+                return 0.0
+            return min(el[1] / mid, float(p.get("qty") or 0.0))
+        ed = exit_dev_params(self.cfg, p["symbol"])
+        if ed is not None and net_bps < ed[2]:
+            return 0.0
+        remain_target = target_exit_remain_qty(
+            self.cfg, p, net_bps, dev_signed_bps)
+        if remain_target is None:
+            return 0.0
+        reduce_qty = float(p.get("qty") or 0.0) - remain_target
+        mid = self.io_books[p["symbol"]].mid or p.get("io_px")
+        if not mid or reduce_qty <= 0:
+            return 0.0
+        min_usd = float(tf.get("min_order_usd", 100.0))
+        if ed is not None:
+            # 25% batch of a <=$300 pair is <=$75, below the $100
+            # generic min; NVDA/ANTH batch floor is $50 so the
+            # 4 batches can actually execute.
+            per = (tf.get("per_symbol") or {}).get(p["symbol"]) or {}
+            min_usd = float(per.get("exit_dev_min_reduce_usd", min_usd))
+        if reduce_qty * mid < min_usd - 1e-9:
+            return 0.0
+        return reduce_qty
+
     def _ladder_reduce_due(self, p, sp, net_bps, now):
         cfg, s = self.cfg, p["symbol"]
+        if target_formula(cfg):
+            if s == "MU" or net_bps is None:
+                return False
+            ed = exit_dev_params(cfg, s)
+            if ed is not None:
+                dev = self._signed_deviation_bps(p, sp, now)
+                if dev is None or net_bps < ed[2] or \
+                        exit_dev_full_reached(cfg, p, dev):
+                    return False  # full-clear branch / net gate
+                return self._target_reduce_qty(p, net_bps, dev) > 0
+            el = exit_ladder_params(cfg, s)
+            if el is not None:
+                tiers, reduce_usd, dev_max = el
+                if net_bps >= tiers[-1]:
+                    return False  # top tier: full-clear branch
+                if net_bps < self._ladder_next_net_tier(p):
+                    return False  # next net tier not reached yet
+                if pair_exposure_usd(p, cfg) <= reduce_usd + 5:
+                    return False  # last tranche: full-clear branch
+                dev = self._signed_deviation_bps(p, sp, now)
+                if dev is None or dev > dev_max:
+                    return False  # staged reduce needs dev regressed
+                return self._target_reduce_qty(p, net_bps, dev) > 0
+            if net_bps >= float(target_formula(cfg)["exit_net_full_bps"]):
+                return False  # whole-close branch clears all
+            return self._target_reduce_qty(p, net_bps) > 0
         lad = cfg.get("ladder") or {}
         if not lad.get("enabled") or s == "MU":
             return False
@@ -4073,19 +5954,35 @@ class Bot:
             dev = -dev
         return dev <= cfg.get("exit_deviation_max_bps", 1.0)
 
-    async def _ladder_reduce(self, p, net_bps):
+    async def _ladder_reduce(self, p, net_bps, dev_signed_bps=None):
         cfg, s = self.cfg, p["symbol"]
         lad = cfg.get("ladder") or {}
         mid = self.io_books[s].mid or p.get("io_px")
         if not mid:
             return
-        qty = round_qty(lad.get("reduce_usd", 50.0) / mid,
-                        symbol_qty_decimals(cfg, s)[0])
-        qty = min(qty, p["qty"] / 2)
+        if target_formula(cfg):
+            qty = round_qty(
+                self._target_reduce_qty(p, net_bps, dev_signed_bps),
+                            symbol_qty_decimals(cfg, s)[0])
+            qty = min(qty, p["qty"])
+        else:
+            qty = round_qty(lad.get("reduce_usd", 50.0) / mid,
+                            symbol_qty_decimals(cfg, s)[0])
+            qty = min(qty, p["qty"] / 2)
         if qty <= dust_tolerance(cfg, s):
             return
-        tier = self._ladder_next_net_tier(p)
-        reason = f"ladder_reduce net {net_bps:.2f}bp tier {tier:g}bp"
+        if target_formula(cfg) and exit_ladder_params(cfg, s):
+            tier = self._ladder_next_net_tier(p)
+            reason = (f"ladder_reduce net {net_bps:.2f}bp "
+                      f"tier {tier:g}bp dev {dev_signed_bps}")
+        elif target_formula(cfg):
+            reason = (f"target_reduce net {net_bps:.2f}bp "
+                      f"dev {dev_signed_bps} "
+                      f"remain_target_qty="
+                      f"{target_exit_remain_qty(cfg, p, net_bps, dev_signed_bps):.6g}")
+        else:
+            tier = self._ladder_next_net_tier(p)
+            reason = f"ladder_reduce net {net_bps:.2f}bp tier {tier:g}bp"
         self.journal.write("close_start", symbol=s, reason=reason,
                            taker=False)
         p["state"] = "closing"
@@ -4105,6 +6002,24 @@ class Bot:
             target = max(float(target), self._ladder_next_net_tier(p))
         return float(target)
 
+    def _exit_ladder_full_due(self, p, sp, net_bps, now):
+        """SNDK net-tier ladder whole-close: net>=top tier (3bp)
+        clears all remaining regardless of deviation; a last
+        tranche (exposure <= one $150 reduce + $5) clears at its
+        next net tier once deviation has regressed to <=1bp."""
+        el = exit_ladder_params(self.cfg, p["symbol"])
+        if el is None or net_bps is None:
+            return False
+        tiers, reduce_usd, dev_max = el
+        if net_bps >= tiers[-1]:
+            return True
+        if pair_exposure_usd(p, self.cfg) > reduce_usd + 5:
+            return False
+        if net_bps < self._ladder_next_net_tier(p):
+            return False
+        dev = self._signed_deviation_bps(p, sp, now)
+        return dev is not None and dev <= dev_max
+
     async def tick_position(self, p, now):
         cfg = self.cfg
         s = p["symbol"]
@@ -4123,15 +6038,26 @@ class Bot:
             widen = dev if p["direction"] == "buy_io" else -dev
         realized_entry = realized_entry_locked_bps(
             p["direction"], p["io_fills"], p["lt_fills"])
+        if target_position_cfg(cfg) and not (
+                (realized_entry is not None and realized_entry < cfg.get(
+                    "bad_entry_exit_bps", -2.0))
+                or in_dividend_window(s, cfg, datetime.now(CST))):
+            return  # normal exit = aggregate target rebalance
         if realized_entry is not None and realized_entry < cfg.get(
                 "bad_entry_exit_bps", -2.0):
             # Fill was adversely selected far beyond the quoted spread
             # (2026-12-18 AMD real -21bp / META -10bp both ended ~-22bp):
             # exit taker now instead of hoping for reversion.
+            self._note_bad_entry(s, realized_entry, now)
             await self.start_close(
                 p, f"bad_entry_locked {realized_entry:.2f}bp", taker=True)
         elif in_dividend_window(s, cfg, datetime.now(CST)):
             await self.start_close(p, "dividend_window", taker=False)
+        elif self.spike_paused(s, now):
+            # Spike breaker: normal close/reduce paused. Bad-lock and
+            # dividend forced exits above are NOT blocked; naked-leg
+            # rescue hedging never passes through tick_position.
+            return
         elif cfg.get("stop_loss_usd_per_pair") is not None and \
                 est_usd is not None and \
                 est_usd <= -cfg["stop_loss_usd_per_pair"]:
@@ -4141,7 +6067,23 @@ class Bot:
             await self.start_close(p, f"basis_widen {widen:.2f}bp", taker=True)
         elif cfg.get("max_hold_s") is not None and held > cfg["max_hold_s"]:
             await self.start_close(p, "timeout_4h", taker=True)
-        elif (cfg.get("ladder") or {}).get("enabled") and s != "MU" \
+        elif target_formula(cfg) and s != "MU" \
+                and net_bps is not None and (
+                    (exit_dev_params(cfg, s) is not None
+                     and net_bps >= exit_dev_params(cfg, s)[2]
+                     and exit_dev_full_reached(
+                         cfg, p, self._signed_deviation_bps(p, sp, now)))
+                    or (exit_dev_params(cfg, s) is None
+                        and exit_ladder_params(cfg, s) is None
+                        and net_bps >= float(
+                            target_formula(cfg)["exit_net_full_bps"]))
+                    or self._exit_ladder_full_due(p, sp, net_bps, now)):
+            await self.start_close(
+                p, f"target_exit_full net {net_bps:.2f}bp "
+                   f"dev {self._signed_deviation_bps(p, sp, now)}",
+                taker=False)
+        elif not target_formula(cfg) \
+                and (cfg.get("ladder") or {}).get("enabled") and s != "MU" \
                 and net_bps is not None and net_bps >= float(
                     ((cfg.get("ladder") or {}).get(
                         "reduce_net_tiers_bps") or [1.0, 2.0, 3.0])[-1]):
@@ -4149,8 +6091,11 @@ class Bot:
             await self.start_close(
                 p, f"net_tier_top_clear net {net_bps:.2f}bp", taker=False)
         elif self._ladder_reduce_due(p, sp, net_bps, now):
-            await self._ladder_reduce(p, net_bps)
-        elif net_bps is not None and net_bps >= self._exit_target_net_bps(p):
+            await self._ladder_reduce(
+                p, net_bps, self._signed_deviation_bps(p, sp, now))
+        elif (not target_formula(cfg) or s == "MU") \
+                and net_bps is not None \
+                and net_bps >= self._exit_target_net_bps(p):
             # v2: prefer exit on basis reversion; if deviation is still
             # wide but locked net already exceeds target by 2bp, take it.
             dev_now = None
@@ -4180,6 +6125,8 @@ class Bot:
                                io_fills=p["io_fills"],
                                lt_fills=p["lt_fills"],
                                io_fee_usd=p["io_fee"],
+                               entry_dev_signed_bps=p.get(
+                                   "entry_dev_signed_bps"),
                                realized_entry_locked_bps=realized_entry_locked_bps(
                                    p["direction"], p["io_fills"],
                                    p["lt_fills"]))
@@ -4264,6 +6211,7 @@ class Bot:
                 lt_entry_px=p["lt_entry_px"],
                 io_fills=p["io_fills"], lt_fills=p["lt_fills"],
                 entry_locked_bps=round(p["entry_locked_bps"], 4),
+                entry_dev_signed_bps=p.get("entry_dev_signed_bps"),
                 position_ts=p["position_ts"])
             log.info("RECOVERED pair %s %s qty=%s io_px=%s lt_px=%s "
                      "entry_locked=%.2fbp position_ts=%s", sym,

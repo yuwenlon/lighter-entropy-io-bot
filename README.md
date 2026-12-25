@@ -1,3 +1,11 @@
+# Pre-concurrent backup 2026-12-25
+
+io-first version before concurrent premium test. Backup branch `backup/pre-concurrent-20261225`. Config is `config.example.json` with account/key paths redacted; no keys, tokens, journal, or basis data included.
+
+Rollback: restore bot.py/config.json/test_bot.py/tg_push_io.py from local/Tokyo `*.bak-20261225-1622-pre-concurrent`, restart single instance, verify flat/HALT/config.
+
+---
+
 # Lighter 主网 × Entropy io 差价机器人
 
 结构：io ALO post-only 限价 maker + Lighter 主网 IOC taker 对冲，平仓同理。

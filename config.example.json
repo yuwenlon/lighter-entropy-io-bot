@@ -1,0 +1,242 @@
+{
+ "account": {
+  "hl_api_key_file": "/path/to/io_api.key",
+  "hl_dex": "io",
+  "hl_main_address": "0x0000000000000000000000000000000000000000",
+  "lighter_account_index": 0,
+  "lighter_api_key_index": 0,
+  "lighter_key_file": "/path/to/lighter_main.key"
+ },
+ "bad_entry_cooldown_s": 180.0,
+ "bad_entry_exit_bps": -2.0,
+ "basis_deviation_min_bps": 3.0,
+ "basis_jump_confirm_s": 2.0,
+ "basis_jump_confirm_samples": 2,
+ "basis_jump_halt_bps": null,
+ "basis_mean_window_s": 14400,
+ "basis_range_5m_max_bps": null,
+ "basis_warmup_min_span_s": 1800,
+ "basis_widen_stop_bps": null,
+ "book_stale_halt_s": 3.0,
+ "book_stale_no_open_s": 1.0,
+ "close_age_gate_ms": null,
+ "close_maker_max_s": 20,
+ "close_maker_reprice_interval_s": 5,
+ "close_reject_cooldown_s": 5.0,
+ "collective_jump_min_symbols": 2,
+ "collective_jump_window_s": 60,
+ "comment": "v6.42 2026-12-25 15:02用户定偏离反向且含费净赚>=0.5bp全清: signed偏离<0(反回合方向)且net>=0.5目标0,仍单笔<=400、减仓冷却5s分片清;反向net<0.5/未知持有不割肉;未反向保持净0.5-3滑动;坏锁定<-2/除息/救援不变;NVDA/SNDK首笔eff双门不变;亏限-1.792836不清HALT停开。 v6.39 2026-12-25 14:50用户定停ANTH只跑NVDA/SNDK: 实查两边空仓挂单0后从symbols/expected_meta/ladder/target_formula彻底移除ANTH,不再订阅io bbo/Lighter ANT order_book 10902、不采样不算basis、不进stale majority(两标的须NVDA+SNDK都stale才全局majority),ratio/除息引用随配置移除;NVDA4-7/SNDK5-8进场400-2000、净赚0.5-3滑动、单笔400、边际2.5、加30s减5s、集中+1、总上限2000、EMA关、pause_new_opens=false不变;亏限1.5已穿(-1.792836)不清、HALT停开新仓不变。 v6.38 2026-12-25 05:16用户定进场400开始净赚0.5-3bps减仓: 进目标400-2000/腿线性NVDA4-7/SNDK5-8/ANTH6-9原始偏离,单笔上限150->400(target_formula+target_position,首笔可进400,保证金预检按单量等比400单需各边约$48);出场撤偏离滑动,改含费净赚滑动0.5-3.0bp:净<0.5不减,净0.5剩回合峰值100%/1.75剩50%/3.0清完线性(差>50才发单,单笔<=400,减5s),净>=0.5期间同标的不加仓防对冲 churn;反向偏离/坏锁定/除息强制清、裸腿救援/HALT不变;EMA关/差>50/加30s/集中+1/边际2.5/亏限1.5不清,先暂停确认空仓改完启动pause_new_opens=false,其余不变。 v6.37 2026-12-25 04:57用户批准撤EMA改出场净赚门: deviation_ema_tau_s=null决策全原始偏离,进NVDA4-7/SNDK5-8/ANTH6-9目标200-2000/腿,出滑动NVDA4-2/SNDK5-3/ANTH6-4目标2000->0,原始门保留4/5/6;目标减仓/清仓须含费可执行净赚>=0.5bp(target_position.exit_min_net_bps=0.5,2026-12-25 05:00用户定0.5,unrealized_bps已扣双边io taker费1.8bp)才发单,净<0.5持仓等(假信号可能卡仓几小时用户已知情);反向偏离/坏锁定/除息强制清不挡,裸腿救援/HALT照常;单笔150/差>50/加30s减5s/集中+1/边际2.5/亏限1.5不清,先暂停确认空仓改完启动pause_new_opens=false,其余不变。 v6.36 2026-12-25用户批准加回EMA+保留原始门: deviation_ema_tau_s=10,EMA门NVDA1.6/SNDK2.0/ANTH2.4(进1.6-2.8/2.0-3.2/2.4-3.6目标200-2000,出EMA1.6-0.8/2.0-1.2/2.4-1.6滑动只减),原始门NVDA4/SNDK5/ANTH6bp保留,先暂停确认空仓改完启动pause_new_opens=false不清亏限,其余不变。 v6.35 2026-12-25用户定去掉EMA: deviation_ema_tau_s=null,偏离决策全回原始偏离,进NVDA4-7/SNDK5-8/ANTH6-9目标200-2000,出4-2/5-3/6-4滑动只减,原始门保留同下限4/5/6;先暂停改完启动pause_new_opens=false不清亏限。 v6.34 2026-12-25用户批准原始偏离双门: 开/加仓须EMA过线且原始偏离同方向>=NVDA4/SNDK5/ANTH6bp(symbols.*.raw_deviation_min_bps),减仓出场不变;改完启动pause_new_opens=false不清亏限。 v6.33 2026-12-25 02:19用户批准: 目标$200-2000/腿线性进NVDA4-7/SNDK5-8/ANTH6-9原始偏离(EMA10x0.4进1.6-2.8/2.0-3.2/2.4-3.6,usd_min100->200);出场滑动只减NVDA4-2/SNDK5-3/ANTH6-4(EMA出1.6-0.8/2.0-1.2/2.4-1.6目标2000->0线性,满仓跌3.9剩1900/跌3剩1000/跌2清),空仓只进场公式开、有仓出场曲线封顶减仓不出公式加仓(进出曲线间持有);单笔150/差额50/加30s减5s/集中+1/边际2.5/亏限1.5不清/pause_new_opens=true保持暂停不启动,其余不变。 v6.32 2026-12-25 00:34用户批准加EMA10偏离: dev=EMA(tau10s,1s采样alpha=0.1)平滑后判方向/门槛/目标/减仓,门槛x0.4缩放NVDA1.6-2.8/SNDK2.0-3.2/ANTH2.4-3.6bp目标$100-2000/腿不变;集中+1bp不缩放(回测口径),尖峰熔断/stop-add16仍看原始偏离,边际门2.5/加仓冷却30s减仓5s/单笔150/总上限2000/10x/io先行/滑点/黑窗/stale/坏锁定/亏限1.5不变不清;pause_new_opens=true保持暂停等用户说启动;2026-12-25 00:37用户批准EMA改完启动pause_new_opens=false,不清亏限,回归两档未批准未加。 v6.31 2026-12-24 23:39用户批准冷却拆分: 加仓30s/减仓单独5s互不阻塞(原共用60s致60s一进一出堆不起仓);其余参数不变。 v6.30追加: 目标仓位$100-2000/腿(门槛100满格2000线性)。 v6.30 2026-12-24 23:05用户定目标仓位分标的区间按偏离程度排: NVDA4-7/SNDK5-8/ANTH6-9bp目标$0-2000/腿,样本自此分段;其余不变。 v6.29 2026-12-24 23:01用户批准改目标仓位分标的版(空仓): NVDA偏离5-8/ANTH6-9/SNDK3-6bp目标$0-2000/腿线性,净仓位记账,差额>50调仓单笔<=150冷却60s/标的,偏离回归目标缩小即减仓(不等净门槛),反向目标0先清;io先行/开滑1.5平滑<=净-1(净<2固定3)/Lighter开1.5平3/总上限2000/10x/尖峰熔断12-20-15s/黑窗3/stale/边际门2.5/集中+1/坏锁定-2冷却180/亏限1.5清零新分段不变;回合(空仓到空仓)记量盈亏时长调仓被拒,TG回合结束推整回合。 v6.28 2026-12-24 15:53用户定加尖峰熔断(15:49 ANTH偏离-109->-52bp尖峰平仓亏$1.071后): spike_breaker 偏离(basis-4h均值)1秒内跳变>12bp或|偏离|>20bp,该标的正常开/平/减暂停15秒,熔断期内再尖峰续期,开仓maker挂单撤掉;救援裸仓对冲/坏锁定强制退出/除息强制平不挡;年龄门保持关(close_age_gate_ms=null),亏限1.5及其余参数不变。 v6.27 2026-12-24 15:36用户定关出场年龄门: close_age_gate_ms 400->null,平/减仓不再因io bbo年龄>400ms不发单(开仓本无年龄门;平仓滑点<=净-1已挡坏价,年龄门与之重复且挡46%出场触发);保留被拒冷却5s/集体stale majority/单标stale30s/坏锁定冷却180s/黑窗3分钟/亏限1.5,其余不变。 v6.26 2026-12-24 15:16用户定关单标行情保护3分钟(io先行后被拒即过滤): basis_range_5m_max_bps 12->null关5分钟振幅门, basis_jump_halt_bps 10->null关单标基差跳变暂停(集体跳变随之无触发);保留集体stale majority/年龄门400ms/坏锁定冷却180s/黑窗3分钟/亏限1.5/单标stale30s symbol halt;其余参数不变。 v6.25 2026-12-24 14:05用户定把MU去掉(一直在读数据): 实查MU两边持仓0后从symbols/expected_meta/dividend_windows/ladder彻底移除,不再订阅io bbo/Lighter order_book 164、不采样不算basis、不进stale majority;NVDA/SNDK/ANTH参数与亏限1.5不变。 v6.24 2026-12-24 04:43用户定SNDK出场改回昨天阶梯净1/2/3: 净1减$150/净2再减/净>=3清剩余,分档减须偏离回归<=1bp(净>=3清完不看偏离,尾仓<=155到下一净档且偏离<=1清);NVDA/ANTH分批回归、进场5-8/6-9/3-6、io先行/开滑1.5/平滑<=净-1(净<2固定3)/亏限1.5 HALT不清,其余不变。 v6.23 2026-12-24 04:40用户定进场区间3个点: NVDA5-8/ANTH6-9/SNDK3-6bp(仓位目标NVDA/ANTH500-2000、SNDK200-2000不变,出场不变,集中厚1bp随新门槛ANTH>7/NVDA>6/SNDK>4);亏限1.5 HALT不清。 v6.22 2026-12-24 04:27用户批准分批:NVDA/ANTH相对进场偏离每降1bp减25%分4批(降1剩75%/降2剩50%/降3剩25%/降4清完,阶梯非线性),净>=1bp才减;批次最小减仓50U(每对上限300的25%=75<通用100下限,不降会被挡合并);无进场偏离记录旧仓仍绝对2/1兜底;SNDK不动,其余不变。 v6.21 2026-12-24 04:24用户问回归2会不会太多,改NVDA/ANTH出场为相对进场偏离:进场有向偏离降3bp减半/降4bp清完(3-4线性),净>=1bp才发单;新开仓记录entry_dev_signed_bps入journal供重启恢复,无记录旧仓保留绝对偏离>=2不减/1.5减半/<=1清完兜底防卡死;SNDK不动(进3-9出净2-4);其余厚进NVDA5-10/ANTH8-14目标500-2000/io先行/开滑1.5/平滑<=净-1/亏限1.5不变。 v6.20 2026-12-24 04:22用户定厚进薄出只改NVDA/ANTH,SNDK不动: NVDA进偏离5-10bp目标500-2000U/腿,ANTH进8-14目标500-2000(单笔上限300/冷却60s不变,分笔加到目标);出场改偏离回归:有向偏离>=2不减/1.5减50%/<=1清完线性,且净>=1bp才发单(净<1不发防亏出);SNDK保持进3-9目标200-2000出净2-4;io先行/开滑1.5/平滑滑动<=净-1/集中厚1/边际门2.5/年龄门400ms/黑窗3/10x/总上限2000/亏限1.5不变。 v6.19 2026-12-24 04:19用户纠正: 开仓滑点不动固定1.5bp(不做开仓滑动);只平/减仓io滑点按净滑动且<利润:净2滑1/净3滑2/净>=6滑4封顶中间线性,始终<=净-1;净<2坏单/强制/除息退出无利润可保保持3bp能执行;Lighter开1.5/平3不变;io先行/亏限1.5不变。 v6.18 2026-12-24 04:17用户定切回io先行+滑动滑点: dual_taker_parallel=false(io先发IOC窄界,零成交不发Lighter,成交WS增量对冲),删io_market_slippage_bps 50市价宽界; io滑点滑动:开仓按计划平均边际<=4bp保持1.5bp,8bp放宽至4bp封顶线性;平/减仓按当前净<=4bp保持3bp,6bp放宽至5bp封顶线性;Lighter滑点开1.5/平3不变;亏限1.5不变,其余分标/集中厚1/出净2-4/边际门2.5/年龄门400ms/黑窗3/10x/上限2000不变。 v6.16 2026-12-24 00:38用户改主意: 市价就不用io先行,保持双并发,io改市价宽界: dual_taker_parallel保持true(v6.15 io先行版仅00:37重启后短暂运行即被本版取代), 新增io_market_slippage_bps=50(io开/平/补平IOC限价=计划最深档或touch宽50bp,HL无真市价单,宽界IOC按最优价成交); Lighter滑点界不变(开1.5/平3,补平阶梯不变),深度/边际门2.5/年龄门400ms/振幅跳变保护12/10暂停3分钟/分标区间/集中厚1/出净2-4/黑窗3分钟/10x/上限2000全不变。 v6.15 2026-12-24 00:36用户定双并发不行切回io先行: dual_taker_parallel true->false(开仓/平仓io先发IOC, io零成交不发Lighter; io成交后WS增量对冲+余量补发); 振幅/跳变保护保留(basis_range_5m_max_bps=12, basis_jump_halt_bps=10, market_halt_cooldown_s=180), 其余分标区间/集中厚1/出净2-4/边际门2.5/滑点开1.5平3/年龄门400ms/黑窗3分钟/10x/上限2000不变。 v6.14 2026-12-23 23:52用户定打开振幅/跳变保护暂停3分钟: basis_range_5m_max_bps=null->12(5分钟基差振幅>12bp不开新仓,原值), basis_jump_halt_bps=null->10(基差跳变>10bp确认后该标的暂停,60s内>=2标的集体暂停全部,原值), market_halt_cooldown_s=180(3分钟,原5分钟v3.8已改3);出场/减仓不受暂停影响。 同批修并行补平滑点阶梯: 补平界逐次放宽base/2x/5/10/20bp(首单SNDK io落空LT成交后固定1.5bp五次全拒裸腿,手动买回@85.00净+0.106;ANTH并行落空自动平净-0.067), qty0裸LT不再记position_open。 其余双并发/分标/集中/出净2-4不变。 v6.13 2026-12-23 23:49用户定双并发开平试试: dual_taker_parallel=true两边同时发IOC, 一腿落空/部分成交立刻补平裸腿(响应一到马上补不等1秒, 最新盘口定价同滑点界开1.5/平3, 最多5次dual_taker_parallel_fix_max=5, 无等待; 未知结果fill_confirm_timeout不盲补HALT); WS增量对冲在并行模式关闭防重复发LT; 两边全落空仍对冲回position+5s冷却; 其余分标区间/集中厚1/出净2-4/边际门2.5/年龄门400ms/黑窗3分钟/10x/上限2000不变。 v6.12 2026-12-23 23:24用户追加单标优先集中: 已有标的持仓时其他标的新开须偏离>其门槛+1bp(concentration_extra_bps=1,ANTH>6/NVDA>4/SNDK>4),同标加仓正常,单标上限2000/腿(per_symbol_max_exposure_usd=2000,总上限仍2000);其余分标区间/出净2-4不变。 v6.11 2026-12-23 23:21用户定分标的进场滑动区间: ANTH偏离5-11bp对应200-2000U/腿,NVDA3-8对应200-2000,SNDK保持3-9对应200-2000;出场净2-4滑动不变,其余不变。 v6.10 2026-12-23 22:55用户定平仓/减仓滑点2.0->3.0bp(2bp平仓全被拒出场堵死),开仓1.5bp不变,其余不变。 v6.9 2026-12-23 21:45用户定边际门0.9->2.5bp(dual_taker_min_marginal_edge_bps,逐档可成交边际须>=2.5才计入计划量,计划量<90%整单跳过)+坏锁定冷却3分钟(真实锁定<-2bp触发bad_entry_exit时该标的停开新仓180s,bad_entry_cooldown_s=180,只禁新开仓出场/减仓照常,内存计时重启清零);其余滑动公式3-9/200-2000、出场净2-4、滑点开1.5平2.0、年龄门400ms、黑窗3分钟、10x、上限2000/腿不变。 v6.8 2026-12-23 21:28用户io补50后定杠杆8->10x(两边全仓)、总敞口上限1500->2000U/腿(target_formula与ladder同步),保证金预检45->36($300/10x=30+缓冲,按单量等比);其余滑动公式/滑点/黑窗3分钟不变。 v6.7 2026-12-23 21:17用户定开收盘黑窗前后各10->3分钟: market_open/close_no_open_before/after_min=3,只禁新开仓出场照常,其余参数不变。 v6.6 2026-12-23 19:41用户定进出都滑动: 进场目标偏离3-9bp对应200-2000U/腿线性(单笔上限300/最小100/总上限1500/开仓冷却60s/同标的反向仓不开),出场滑动净2目标=峰值/净3减50%/净4清完中间线性(减仓<100不发,净>=4全清);滑点开1.5平2.0/年龄门400ms/被拒冷却5s/黑窗/HALT对账不变;MU只减净6不变。 v6.5 2026-12-23 19:09用户定滑点界放小: 只平仓/减仓3->2.0bp,开仓保持1.5bp不动,其余参数不变。 v6.4 2026-12-23 00:36用户定平仓/减仓滑点界6->3bp(出场净1-3bp,6bp界价格跑5bp仍成交会亏): dual_taker_close_slippage_bps=3.0,开仓滑点1.5bp不变,其余参数不变。 v6.3续2 2026-12-22 23:25用户改平仓分档1/2/3减完不用4: 净到1减一档$150、到2再减一档、净>=3清剩余全部;三标NVDA/SNDK/ANTH进仓3/4/5/6每档$300同一套不变,MU只减净6bp不变。 v6.3续 2026-12-22 23:24用户定三标NVDA/SNDK/ANTH进仓出仓同一套: 进仓偏离/锁定阶梯3/4/5/6bp每档$300同标的最多4档(ANTH由8/13两档改为同套,进场门8->3bp),出仓净1/2/3/4分档减$150最高4bp净>=4清剩余;MU非三标仍只减不加出场净6bp不变。 v6.3 2026-12-22 23:22用户纠正按caidaobaba净bp分档减仓(不是偏离回归3.5bp才减): NVDA/SNDK/ANTH净bp档位1/2/3/4最高4bp:到1减一档$150、到2再减一档、到3再减、净>=4清剩余全部(每对$300即净1减$150/净2清剩余;更大仓位逐档$150,净>=4不清等直接全清),每档须偏离回归dev<=1bp或净>=3bp绕过;最后一档按其下一净档清(未减过的$100旧对净>=1清);MU不变只减不加出场净6bp;其余阶梯进场3/4/5/6每档$300/ANTH8,13/总敞口$1500/年龄门400ms/被拒冷却5s/滑点开1.5平6bp不变。 v6.2 2026-12-22 22:37 MU混合方向reduce-only误判HALT修复+年龄门/被拒冷却: 平仓/减仓reduce-only按同标的全部对净额判定(净额不支持则不带reduce-only,数量仍限本对;不再误判io leg flat HALT);io bbo交易所时间戳年龄>400ms不发平仓/减仓单(close_age_gate_ms=400);同对被拒后5秒冷却不重试(close_reject_cooldown_s=5);滑点界保持6bp不变(用户否定放大/动态滑点);其余阶梯3/4/5/6每档$300/ANTH8,13/MU只减不加出场6/净1-5灵活/总敞口$1500不变。 v6.1 2026-12-22 22:19用户定进场改3/4/5/6bp阶梯每档$300/腿: NVDA/SNDK阈值3/4/5/6(进场锁定/偏离门同步3bp),ANTH保持8/13每档$300最多2档,总敞口$1500/腿不变(5档满,max_pairs=5),减仓按比例$50->$150,保证金预检15->45(300/8=37.5/档);MU只减不加不变,出场灵活净>=1bp即可减/清(NVDA/SNDK/ANTH最后一档净1bp,减仓净>=1bp,上限5不卡;MU保持6bp只减不加),偏离>=16停加/真实锁定<-2/日亏$5累计$10/io先行/bbo顶档(顶档量门随notional升$300)/黑窗除息对账不变。 v6.0 2026-12-22 22:11用户定caidaobaba阶梯模式: NVDA/SNDK/ANTH新开,MU只减不加原出场6bp平完移除;1档偏离/锁定>=4bp(NVDA/SNDK)开$100/腿,NVDA每走阔3bp加档7/10/13,SNDK每5bp加档9/14/19,ANTH偏离>=8bp每5bp加档13;同标的最多4档(ANTH2档),总敞口上限$1500/腿替代8对上限;回归每3bp(ANTH5bp)且净>=0减$50,最后一档出场NVDA净4/MU6/SNDK6/ANTH6;偏离>=16bp停加告警,真实锁定<-2退出,日亏$5累计$10停;io:ANTH对Lighter ANT等价值比值对冲ratio_scale=17.615(2026-12-22实测中枢),数量等价值换算,比值滚动4h均线中枢;保证金预检25->15(15档x$100/8x=$187.5/边);io先行/bbo顶档/黑窗/除息/对账HALT不变。 v5.1 2026-12-22 21:52 用户定NVDA出场6->4bp,MU/SNDK保持6bp: symbols.NVDA.exit_target_net_bps=4.0,MU/SNDK=6.0,全局exit_target_net_bps=6.0为兜底;其余进场4bp/滑点开1.5平6bp/1分钟均值门关/$100腿上限8对不变。 v5.0 2026-12-22 17:58 用户定关掉进场1分钟均值门试试(SNDK尖峰型信号被挡死0单): one_min_confirm_ratio=0.0禁用1分钟均值确认;进场锁定/偏离4bp、出场6bp、滑点开1.5/平6bp、NVDA+MU+SNDK $100/腿上限8对/io先行/bbo报价不变。 v4.9 2026-12-22 17:30 用户定出场目标4->6bp+平仓滑点8->6bp(8bp滑点能成交但滑点吃约5bp超4bp目标利润,回测6bp单均+3.08bp量-23%): exit_target_net_bps=6.0, dual_taker_close_slippage_bps=6.0;进场4bp/开仓滑点1.5bp/NVDA+MU+SNDK $100/腿上限8对/io先行/bbo报价不变。 v4.8 2026-12-22 17:13 用户定平仓滑点4->8bp(bbo后试平仍全拒): dual_taker_close_slippage_bps=8.0,开仓滑点1.5bp不变;其余4/4 NVDA+MU+SNDK 100USD/腿上限8对/io先行/bbo报价不变。 v4.7 2026-12-22 00:42 用户两边补资金后定总上限6->8对: max_pairs=8, max_pairs_per_symbol=8(无同标的上限); 实查HL可用约$126.3/Lighter可用约$126.9(现6对在仓),8对8x保证金约$100/边,开第7/8对预检$25余量充足;其余不变。 v4.6 2026-12-22 00:09 用户定不用设置同标的上限: max_pairs_per_symbol 4->6(等于总上限6);其余不变。 v4.5 2026-12-22 00:04 用户定总上限4->6对,保证金不够调高杠杆: leverage 5->8(两边NVDA/MU/SNDK统一全仓8x;实查Lighter权益约$89.5/HL USDC约$113.4,6对$600/边8x保证金$75/边,开第6对前Lighter可用约$27>预检$25,7x约$18不够,故8x为最低整数档), max_pairs=6, max_pairs_per_symbol保持4;其余4/4 NVDA+MU+SNDK $100/腿/io先行/WS推送对冲/滑点开1.5平4bp/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.4 2026-12-21 23:47 用户定SNDK加入实盘: SNDK trade_enabled=true, 参数同NVDA/MU 4/4(锁定/偏离>=4,1分钟均值确认100%,出场净4), $100/腿, 总上限4对/同标的4对不变; io SNDK asset200002全仓5x(onlyIsolated=false,growth enabled), Lighter market11649 active; SNDK无分红无除息窗(2026-12-21核); 其余io先行/WS推送对冲/滑点开1.5平4bp/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.3 2026-12-21 22:59 用户定平仓滑点3->4bp试试: dual_taker_close_slippage_bps=4.0,开仓滑点1.5bp不变;其余4/4 NVDA+MU $100/腿上限4对/io先行/WS推送对冲/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.2 2026-12-21 22:52 用户定关保护门: basis_range_5m_max_bps=null关5分钟振幅门, basis_jump_halt_bps=null关单标的基差跳变暂停(集体跳变随之无触发);保留黑窗前后各10分钟/盘口stale/真实锁定<-2/日亏$5累计$10/除息/对账裸仓等其他风控;其余4/4 NVDA+MU $100/腿上限4对/io先行/WS推送对冲/滑点开1.5平3bp不变。 v4.1 2026-12-21 22:38 用户定WS成交推送对冲: io IOC成交推送(userFills)一到即按累计成交增量发Lighter IOC对冲开/平,不等io REST响应(~1s);tid去重+累计目标防重复,部分成交增量对冲,主流程只补未发量,落空中止不发Lighter不变;黑窗开盘/收盘前后各10分钟(v4.0)一并生效;其余4/4 NVDA+MU $100/腿上限4对/io先行/滑点开1.5平3bp/保护冷却3分钟不变。 v4.0 2026-12-21 22:35 用户定黑窗改回开盘/收盘前后各10分钟: market_open_no_open_after_min 20->10,其余三项本就10;只禁新开仓,已有持仓出场照常;其余参数不变。 v3.9 2026-12-21 19:26 用户定改推送触发评估: WS盘口推送触发tick_live(原1s轮询),节流0.2s,在途单飞锁+事件合并防重复评估,1s心跳兜底stale/对账,series/跳变统计保持1s口径;其余4/4 NVDA+MU $100/腿上限4对/io先行/滑点/保护不变。 v3.8 2026-12-21 19:04 用户定保护暂停改3分钟: market_halt_cooldown_s 300->180(单标的基差跳变/集体跳变/全局行情暂停共用);其余参数不变。 v3.7 2026-12-21 12:24 用户定A+D+平仓滑点3bp: 平仓io腿先行IOC,落空中止不发Lighter(两腿仍对冲回position),io成交后Lighter按平衡量新鲜盘口定价;开仓同改io先行,0成交中止不发Lighter,成交后按io成交量对冲;补单读最新盘口+journal io_resp;滑点拆分开仓1.5bp/平仓3bp;其余4/4 NVDA+MU $100/腿上限4对不变。 v3.6 2026-12-20 18:19 用户定仓位上限改4对: max_pairs=4且max_pairs_per_symbol=4(同标的最多4对), $100/腿, NVDA+MU双taker 4/4及其余保护不变; 改前实查MU 2对在仓(io多0.25/Lighter空0.25对齐), HL可用$62.18/Lighter可用$62.09, 够再开2对(每对预检各$25)。 v3.5 2026-12-19 21:57 用户定仓位上限改3对: max_pairs=3且max_pairs_per_symbol=3(NVDA同标的最多3对), $100/腿, NVDA+MU双taker 4/4及其余保护不变; 保证金预检每对需io_cross/Lighter各$25, 改前实查HL可用$65.25/Lighter可用$58.46(已有NVDA 2对在仓)够开第三对。 v3.4 2026-12-19 21:07 用户批准加MU双taker实盘: MU trade_enabled=true, 参数同NVDA 4/4(锁定/偏离>=4,1分钟均值确认100%), 00/腿, 全局上限2对, 双taker开平; MU两边5x全仓已核, 除息窗2026-12-28~12-29保留; SNDK仍停交易只采样。 v3.3 2026-12-19 18:49 用户批准借鉴entropy-arb延迟设计: Lighter成交确认改account_orders WS推送(下单前登记client_order_index,终态唤醒)+去掉固定sleep0.5s,超时1s回落REST查同一订单号(总超时10s),订单号去重不重复下单;策略参数不变4/4 NVDA only上限2。 v3.2 2026-12-19 17:58 用户批准改成4/4: NVDA锁定/偏离>=4(1分钟均值确认100%同步4),出场净4不变;NVDA only/仓位上限2/$100腿/无走阔止损超时/真实锁定<-2/日亏累计停机不变。 v3.1 2026-12-19 15:07 用户批准关掉4h超时强平(max_hold_s=null),仓位上限调2: max_pairs=2且max_pairs_per_symbol=2(NVDA同标的最多2对,同标的至多1个挂单maker/closing时不开新仓);5/4 $100/腿 真实锁定<-2退出/日亏累计停机/盈利出场不变。 v3.0 2026-12-19 15:02 用户批准关掉走阔强平(原6bp)与单对$2止损: 两项设null禁用; 保留真实锁定<-2bp立即taker退出、日亏$5/累计$10停机、盈利出场、4h超时、除息等其他保护。 v2.9 2026-12-19 14:19 用户批准先只改出场+只留NVDA: 平仓maker每5s改价跟随io盘口(贴touch不穿价),最长20s未成交转taker;强平/止损/真实锁定<-2立即taker不变。MU/SNDK trade_enabled=false停交易只采样(盘口/对账/保护门保留);5/4 max_pairs2 $100/腿不变。 v2.8 2026-12-19 01:14 用户定改成5/4: NVDA/MU/SNDK锁定>=5/偏离>=5(1分钟均值确认100%同步5), 出场目标净4bp不变, max_pairs=2不变, 其余参数/保护门不变。 v2.7 2026-12-19 01:11 用户定改成同时最多2对: max_pairs 1->2, 同标的最多1对保持, 4/4参数与100/腿不变。 v2.6 2026-12-18 23:47 用户定改回4/4: NVDA/MU/SNDK锁定>=4/偏离>=4(1分钟均值确认100%同步4), 出场目标净4bp不变, 其余参数/保护门不变, max_pairs=1, $100/腿。 v2.5 2026-12-18 23:46 用户定进场抬到5bp: NVDA/MU/SNDK锁定>=5/偏离>=5(1分钟均值确认100%同步5), 出场目标净保持4bp, 其余参数/保护门不变, max_pairs=1, 00/腿。 v2.4 2026-12-18 22:52 用户定参数一档档加: 进场先4bp档(NVDA/MU/SNDK统一锁定4/偏离4), 出场目标净4bp; 覆盖此前8/6设想; 无每小时上限/平仓冷却; maker floor3bp, 1分钟均值确认100%, TTL NVDA20s/MU/SNDK30s, 平仓maker最长60s。pause_new_opens=true保持暂停等确认。 v2.3修正 2026-12-18 22:50 用户纠正: 不要每小时开仓上限/平仓冷却硬限制, 已撤; 只拉高门槛与出场质量降单量: NVDA锁定8/偏离6, MU/SNDK锁定9/偏离6, maker floor6bp, 1分钟均值确认须达100%门槛, maker TTL NVDA20s/MU/SNDK30s, 出场目标净5->8bp, 平仓maker最长120->60s转taker。pause_new_opens=true保持暂停。 v2.3 2026-12-18 22:50 用户要求降低开仓频率: NVDA进场锁定5->8bp/偏离4->6bp, MU/SNDK 6->9bp/偏离4->6bp, maker挂单floor 3->5bp, 平仓后冷却600s不开新仓, 每小时最多开仓2次(计maker挂单)。pause_new_opens=true保持暂停等用户确认。 v2.2 2026-12-18 22:36: 只做大成交量标的 NVDA(io日量38.7M)/MU(19.3M)/SNDK(12.7M) 全仓5x; AMD(0.72M)/GOOGL(0.22M)/META(0.37M,首单-22.6bp)停交易保留采样; AAPL日量仅0.79M不加。集体跳变(60s内>=2标的跳变)全停开5min; 成交后真实锁定<-2bp立即taker退出; 美股开盘9:30ET前后10min+收盘16:00ET前后各10min禁止新开并撤开仓挂单(美东时区自动夏令时,出场照常)。v2.1门槛/exit5bp/close120s/max_pairs1保留。仓位$100/腿日亏$5累计$10单对止损$2不变。MU/SNDK无采样预载,重启后约30min预热才开单。",
+ "cumulative_loss_halt_usd": 1.5,
+ "daily_loss_halt_usd": 1.5,
+ "deviation_ema_tau_s": null,
+ "dividend_calendar_note": "2026-12-25 v6.39: ANTH已移除(持仓0,不再订阅/采样/除息窗);NVDA下一期约2027-03未宣布;SNDK不派息、无已宣布除息日(2026-12-21核),无除息窗,每月复核。窗口开始前1h起平仓、窗口内不开新仓。",
+ "dividend_calendar_updated": "2026-12-21",
+ "dividend_windows": [],
+ "dry_run": false,
+ "dual_taker_close_slippage_bps": 3.0,
+ "dual_taker_enabled": true,
+ "dual_taker_min_marginal_edge_bps": 2.5,
+ "dual_taker_open_slippage_bps": 1.5,
+ "dual_taker_parallel": false,
+ "dual_taker_parallel_fix_max": 5,
+ "enabled": true,
+ "entry_locked_min_bps": 2.0,
+ "exit_deviation_max_bps": 1.0,
+ "exit_target_net_bps": 6.0,
+ "expected_meta": {
+  "AMD": {
+   "hl_sz_decimals": 3,
+   "hl_universe_index": 23,
+   "lighter_market_id": 138,
+   "lighter_price_decimals": 2,
+   "lighter_size_decimals": 4
+  },
+  "GOOGL": {
+   "hl_sz_decimals": 3,
+   "hl_universe_index": 18,
+   "lighter_market_id": 116,
+   "lighter_price_decimals": 2,
+   "lighter_size_decimals": 4
+  },
+  "META": {
+   "hl_sz_decimals": 3,
+   "hl_universe_index": 20,
+   "lighter_market_id": 117,
+   "lighter_price_decimals": 2,
+   "lighter_size_decimals": 4
+  },
+  "NVDA": {
+   "hl_sz_decimals": 3,
+   "hl_universe_index": 14,
+   "lighter_market_id": 110,
+   "lighter_price_decimals": 3,
+   "lighter_size_decimals": 3
+  },
+  "SNDK": {
+   "hl_sz_decimals": 4,
+   "hl_universe_index": 2,
+   "lighter_market_id": 11649,
+   "lighter_price_decimals": 2,
+   "lighter_size_decimals": 4
+  },
+  "comment": "启动时现场解析并与此校验，不一致直接停机报错，防止 asset index/market id 漂移下错单。"
+ },
+ "funding_per_side_usd": 100,
+ "hedge_ladder_bps": [
+  0,
+  2,
+  5,
+  10
+ ],
+ "io_maker_fee_bps": 0.3,
+ "io_taker_fee_bps": 0.9,
+ "isolated_margin_target_usd": 30,
+ "ladder": {
+  "enabled": true,
+  "max_exposure_usd": 2000.0,
+  "max_tiers_per_symbol": {
+   "NVDA": 4,
+   "SNDK": 4
+  },
+  "reduce_min_net_bps": 1.0,
+  "reduce_net_tiers_bps": [
+   1.0,
+   2.0,
+   3.0
+  ],
+  "reduce_usd": 150.0,
+  "stop_add_deviation_bps": 16.0,
+  "thresholds_bps": {
+   "NVDA": [
+    3,
+    4,
+    5,
+    6
+   ],
+   "SNDK": [
+    3,
+    4,
+    5,
+    6
+   ]
+  }
+ },
+ "leverage": 10,
+ "lighter_order_confirm_timeout_s": 10.0,
+ "lighter_order_ws_timeout_s": 1.0,
+ "lighter_taker_fee_bps": 0.0,
+ "maker_adverse_cancel_bps": 0.5,
+ "maker_entry_floor_bps": 3.0,
+ "margin_note": "最高同时8对(无同标的上限)。$100/腿8x名义保证金$12.5/对,8对全仓保证金$100/边;预检每对需io_cross/Lighter各$25可用余额,不足跳过该对不开、不HALT。2026-12-22实查Lighter权益约$89.5/HL USDC总约$113.4,8x为能过$25预检开满6对的最低整数杠杆(7x开第6对前Lighter可用约$18<25)。日亏$5/累计$10停机不变。",
+ "margin_precheck_usd": {
+  "io_cross": 36,
+  "io_isolated": 90,
+  "lighter": 36
+ },
+ "market_close_no_open_after_min": 3,
+ "market_close_no_open_before_min": 3,
+ "market_halt_cooldown_s": 180,
+ "market_halt_max_per_window": 3,
+ "market_halt_window_s": 3600,
+ "market_open_no_open_after_min": 3,
+ "market_open_no_open_before_min": 3,
+ "max_adverse_funding_bps_per_hour": 2.0,
+ "max_hold_s": null,
+ "max_pairs": 5,
+ "max_pairs_per_symbol": 4,
+ "max_reprices": 2,
+ "naked_halt_s": 30,
+ "naked_warn_s": 5,
+ "notional_usd": 300.0,
+ "nvda_warmup_min_span_s": 3600,
+ "one_min_confirm_ratio": 0.0,
+ "one_min_confirm_s": 60,
+ "partial_hedge_min_usd": 10.0,
+ "pause_new_opens": false,
+ "push_eval_min_interval_s": 0.2,
+ "recheck_interval_s": 1,
+ "sliding_slippage": {
+  "close_cap_bps": 4.0,
+  "close_forced_bps": 3.0,
+  "open_fixed_bps": 1.5
+ },
+ "spike_breaker": {
+  "dev_abs_max_bps": 20.0,
+  "enabled": true,
+  "jump_bps": 12.0,
+  "jump_window_s": 1.0,
+  "pause_s": 15.0
+ },
+ "stop_loss_usd_per_pair": null,
+ "symbols": {
+  "NVDA": {
+   "basis_deviation_min_bps": 4.0,
+   "entry_locked_min_bps": 3.0,
+   "exit_target_net_bps": 1.0,
+   "io_isolated": false,
+   "raw_deviation_min_bps": 4.0,
+   "trade_enabled": true,
+   "ttl_s": 20
+  },
+  "SNDK": {
+   "basis_deviation_min_bps": 5.0,
+   "entry_locked_min_bps": 3.0,
+   "exit_target_net_bps": 1.0,
+   "io_isolated": false,
+   "raw_deviation_min_bps": 5.0,
+   "trade_enabled": true,
+   "ttl_s": 30
+  }
+ },
+ "target_formula": {
+  "concentration_extra_bps": 1.0,
+  "dev_max_bps": 9.0,
+  "dev_min_bps": 4.0,
+  "enabled": true,
+  "exit_net_full_bps": 4.0,
+  "exit_net_start_bps": 2.0,
+  "max_exposure_usd": 2000.0,
+  "max_order_usd": 400.0,
+  "min_order_usd": 50.0,
+  "open_cooldown_s": 30.0,
+  "per_symbol": {
+   "NVDA": {
+    "dev_max_bps": 7.0,
+    "dev_min_bps": 4.0,
+    "exit_dev_floor_bps": 2.0,
+    "exit_dev_full_bps": 4.0,
+    "usd_max": 2000.0,
+    "usd_min": 400.0
+   },
+   "SNDK": {
+    "dev_max_bps": 8.0,
+    "dev_min_bps": 5.0,
+    "exit_dev_floor_bps": 3.0,
+    "exit_dev_full_bps": 5.0,
+    "usd_max": 2000.0,
+    "usd_min": 400.0
+   }
+  },
+  "per_symbol_max_exposure_usd": 2000.0,
+  "usd_max": 2000.0,
+  "usd_min": 400.0
+ },
+ "first_entry_gate": {
+  "blocked_log_interval_s": 30.0,
+  "enabled": true,
+  "offset_min_samples": 5,
+  "offset_window": 20,
+  "plan_margin_min_bps": 3.5
+ },
+ "target_position": {
+  "add_cooldown_s": 30.0,
+  "enabled": true,
+  "exit_min_net_bps": 0.5,
+  "exit_net_full_bps": 3.0,
+  "exit_net_start_bps": 0.5,
+  "max_order_usd": 400.0,
+  "opposite_deviation_clear_net_bps": 0.5,
+  "rebalance_min_usd": 50.0,
+  "reduce_cooldown_s": 5.0
+ }
+}
