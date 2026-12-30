@@ -1,0 +1,283 @@
+{
+  "_template_note": "Sanitized template 2026-12-30: replace REPLACE_ME placeholders locally; never commit real keys/tokens/addresses.",
+  "account": {
+    "hl_api_key_file": "REPLACE_ME",
+    "hl_dex": "io",
+    "hl_main_address": "REPLACE_ME",
+    "lighter_account_index": 0,
+    "lighter_api_key_index": 0,
+    "lighter_key_file": "REPLACE_ME"
+  },
+  "bad_entry_cooldown_s": 0.0,
+  "bad_entry_exit_bps": -2.0,
+  "bad_entry_forced_exit_enabled": false,
+  "basis_deviation_min_bps": 3.0,
+  "basis_jump_confirm_s": 2.0,
+  "basis_jump_confirm_samples": 2,
+  "basis_jump_halt_bps": null,
+  "basis_mean_window_s": 14400,
+  "basis_range_5m_max_bps": null,
+  "basis_warmup_min_span_s": 1800,
+  "basis_widen_stop_bps": null,
+  "book_stale_halt_s": 3.0,
+  "book_stale_no_open_s": 0.5,
+  "close_age_gate_ms": 1000,
+  "close_maker_max_s": 20,
+  "close_maker_reprice_interval_s": 5,
+  "close_reject_cooldown_s": 5.0,
+  "collective_jump_min_symbols": 2,
+  "collective_jump_window_s": 60,
+  "comment": "",
+  "concurrent_premium": {
+    "bound_base_bps": 1.5,
+    "bound_cap_bps": 1.5,
+    "comment": "",
+    "concentration_extra_bps": 1.0,
+    "enabled": true,
+    "inventory_k_bps": 5.0,
+    "io_bound_base_bps": 1.5,
+    "io_bound_cap_bps": 1.5,
+    "max_exposure_usd": 1500.0,
+    "max_order_usd": 400.0,
+    "min_marginal_excess_bps": 2.0,
+    "min_order_usd": 50.0,
+    "per_symbol": {
+      "NVDA": {
+        "band_bps": 2.5,
+        "midline_bps": -6.5
+      },
+      "SNDK": {
+        "band_bps": 3.0,
+        "midline_bps": -2.0
+      }
+    },
+    "usd_min": 400.0,
+    "usd_span_bps": 3.0
+  },
+  "cumulative_loss_halt_usd": 1.5,
+  "daily_loss_halt_usd": 1.5,
+  "deviation_ema_tau_s": null,
+  "dividend_calendar_note": "2026-12-25 v6.39: ANTH已移除(持仓0,不再订阅/采样/除息窗);NVDA下一期约2027-03未宣布;SNDK不派息、无已宣布除息日(2026-12-21核),无除息窗,每月复核。窗口开始前1h起平仓、窗口内不开新仓。",
+  "dividend_calendar_updated": "2026-12-21",
+  "dividend_windows": [],
+  "dry_run": false,
+  "dual_taker_close_slippage_bps": 1.5,
+  "dual_taker_enabled": true,
+  "dual_taker_min_marginal_edge_bps": 3.5,
+  "dual_taker_open_slippage_bps": 1.5,
+  "dual_taker_parallel": false,
+  "dual_taker_parallel_fix_max": 5,
+  "dual_taker_parallel_fix_slip_cap_bps": 20.0,
+  "enabled": true,
+  "entry_locked_min_bps": 2.0,
+  "exit_deviation_max_bps": 1.0,
+  "exit_target_net_bps": 6.0,
+  "expected_meta": {
+    "AMD": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 23,
+      "lighter_market_id": 138,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "GOOGL": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 18,
+      "lighter_market_id": 116,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "META": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 20,
+      "lighter_market_id": 117,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "NVDA": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 14,
+      "lighter_market_id": 110,
+      "lighter_price_decimals": 3,
+      "lighter_size_decimals": 3
+    },
+    "SNDK": {
+      "hl_sz_decimals": 4,
+      "hl_universe_index": 2,
+      "lighter_market_id": 11649,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "comment": ""
+  },
+  "first_entry_gate": {
+    "blocked_log_interval_s": 30.0,
+    "enabled": false,
+    "offset_min_samples": 5,
+    "offset_window": 20,
+    "plan_margin_min_bps": 3.5
+  },
+  "funding_per_side_usd": 100,
+  "hedge_ladder_bps": [
+    0,
+    2,
+    5,
+    10
+  ],
+  "io_maker_fee_bps": 0.3,
+  "io_taker_fee_bps": 0.9,
+  "isolated_margin_target_usd": 30,
+  "ladder": {
+    "enabled": true,
+    "max_exposure_usd": 1500.0,
+    "max_tiers_per_symbol": {
+      "NVDA": 4,
+      "SNDK": 4
+    },
+    "reduce_min_net_bps": 1.0,
+    "reduce_net_tiers_bps": [
+      1.0,
+      2.0,
+      3.0
+    ],
+    "reduce_usd": 150.0,
+    "stop_add_deviation_bps": 16.0,
+    "thresholds_bps": {
+      "NVDA": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "SNDK": [
+        3,
+        4,
+        5,
+        6
+      ]
+    }
+  },
+  "leverage": 10,
+  "lighter_order_confirm_timeout_s": 10.0,
+  "lighter_order_ws_timeout_s": 1.0,
+  "lighter_taker_fee_bps": 0.0,
+  "maker_adverse_cancel_bps": 0.5,
+  "maker_entry_floor_bps": 3.0,
+  "margin_note": "最高同时8对(无同标的上限)。$100/腿8x名义保证金$12.5/对,8对全仓保证金$100/边;预检每对需io_cross/Lighter各$25可用余额,不足跳过该对不开、不HALT。2026-12-22实查Lighter权益约$89.5/HL USDC总约$113.4,8x为能过$25预检开满6对的最低整数杠杆(7x开第6对前Lighter可用约$18<25)。日亏$5/累计$10停机不变。",
+  "margin_precheck_usd": {
+    "io_cross": 36,
+    "io_isolated": 90,
+    "lighter": 36
+  },
+  "market_close_no_open_after_min": 3,
+  "market_close_no_open_before_min": 3,
+  "market_halt_cooldown_s": 180,
+  "market_open_no_open_after_min": 3,
+  "market_open_no_open_before_min": 3,
+  "max_adverse_funding_bps_per_hour": 2.0,
+  "max_hold_s": null,
+  "max_pairs": 5,
+  "max_pairs_per_symbol": 4,
+  "max_reprices": 2,
+  "naked_halt_s": 30,
+  "naked_warn_s": 5,
+  "notional_usd": 300.0,
+  "nvda_warmup_min_span_s": 3600,
+  "one_min_confirm_ratio": 0.0,
+  "one_min_confirm_s": 60,
+  "partial_hedge_min_usd": 10.0,
+  "pause_new_opens": false,
+  "push_eval_min_interval_s": 0.2,
+  "recheck_interval_s": 1,
+  "shadow_signal": {
+    "comment": "",
+    "enabled": true,
+    "path": "shadow_signal.jsonl"
+  },
+  "sliding_slippage": {
+    "close_cap_bps": 3.0,
+    "close_floor_bps": 1.5,
+    "close_forced_bps": 1.5,
+    "open_fixed_bps": 1.5
+  },
+  "spike_breaker": {
+    "dev_abs_max_bps": 20.0,
+    "enabled": true,
+    "jump_bps": 12.0,
+    "jump_window_s": 1.0,
+    "pause_s": 5.0
+  },
+  "stop_loss_usd_per_pair": null,
+  "symbols": {
+    "NVDA": {
+      "basis_deviation_min_bps": 4.0,
+      "entry_locked_min_bps": 3.0,
+      "exit_target_net_bps": 1.0,
+      "io_isolated": false,
+      "raw_deviation_min_bps": 4.0,
+      "trade_enabled": true,
+      "ttl_s": 20
+    },
+    "SNDK": {
+      "basis_deviation_min_bps": 5.0,
+      "entry_locked_min_bps": 3.0,
+      "exit_target_net_bps": 1.0,
+      "io_isolated": false,
+      "raw_deviation_min_bps": 5.0,
+      "trade_enabled": true,
+      "ttl_s": 30
+    }
+  },
+  "target_formula": {
+    "concentration_extra_bps": 1.0,
+    "dev_max_bps": 9.0,
+    "dev_min_bps": 4.0,
+    "enabled": true,
+    "exit_net_full_bps": 4.0,
+    "exit_net_start_bps": 2.0,
+    "max_exposure_usd": 1500.0,
+    "max_order_usd": 400.0,
+    "min_order_usd": 50.0,
+    "open_cooldown_s": 30.0,
+    "per_symbol": {
+      "NVDA": {
+        "dev_max_bps": 7.0,
+        "dev_min_bps": 4.0,
+        "exit_dev_floor_bps": 2.0,
+        "exit_dev_full_bps": 4.0,
+        "usd_max": 1500.0,
+        "usd_min": 400.0
+      },
+      "SNDK": {
+        "dev_max_bps": 8.0,
+        "dev_min_bps": 5.0,
+        "exit_dev_floor_bps": 3.0,
+        "exit_dev_full_bps": 5.0,
+        "usd_max": 1500.0,
+        "usd_min": 400.0
+      }
+    },
+    "per_symbol_max_exposure_usd": 1500.0,
+    "usd_max": 1500.0,
+    "usd_min": 400.0
+  },
+  "target_position": {
+    "add_cooldown_s": 30.0,
+    "enabled": true,
+    "exit_min_net_bps": 0.0,
+    "exit_net_full_bps": 3.0,
+    "exit_net_start_bps": 0.0,
+    "max_order_usd": 400.0,
+    "opposite_deviation_clear_net_bps": 0.0,
+    "per_symbol": {
+      "SNDK": {
+        "exit_min_net_bps": 1.0,
+        "exit_net_full_bps": 3.0,
+        "exit_net_start_bps": 1.0,
+        "opposite_deviation_clear_net_bps": 1.0
+      }
+    },
+    "rebalance_min_usd": 50.0,
+    "reduce_cooldown_s": 5.0
+  }
+}

@@ -1,225 +1,283 @@
 {
- "account": {
-  "hl_api_key_file": "/root/lighter-io/io_api.key",
-  "hl_dex": "io",
-  "hl_main_address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
-  "lighter_account_index": 683709,
-  "lighter_api_key_index": 5,
-  "lighter_key_file": "/root/lighter-io/lighter_main.key"
- },
- "bad_entry_exit_bps": -2.0,
- "basis_deviation_min_bps": 3.0,
- "basis_jump_confirm_s": 2.0,
- "basis_jump_confirm_samples": 2,
- "basis_jump_halt_bps": null,
- "basis_mean_window_s": 14400,
- "basis_range_5m_max_bps": null,
- "basis_warmup_min_span_s": 1800,
- "basis_widen_stop_bps": null,
- "book_stale_halt_s": 3.0,
- "book_stale_no_open_s": 1.0,
- "close_age_gate_ms": 400.0,
- "close_maker_max_s": 20,
- "close_maker_reprice_interval_s": 5,
- "close_reject_cooldown_s": 5.0,
- "collective_jump_min_symbols": 2,
- "collective_jump_window_s": 60,
- "comment": "v6.3续2 2026-12-22 23:25用户改平仓分档1/2/3减完不用4: 净到1减一档$150、到2再减一档、净>=3清剩余全部;三标NVDA/SNDK/ANTH进仓3/4/5/6每档$300同一套不变,MU只减净6bp不变。 v6.3续 2026-12-22 23:24用户定三标NVDA/SNDK/ANTH进仓出仓同一套: 进仓偏离/锁定阶梯3/4/5/6bp每档$300同标的最多4档(ANTH由8/13两档改为同套,进场门8->3bp),出仓净1/2/3/4分档减$150最高4bp净>=4清剩余;MU非三标仍只减不加出场净6bp不变。 v6.3 2026-12-22 23:22用户纠正按caidaobaba净bp分档减仓(不是偏离回归3.5bp才减): NVDA/SNDK/ANTH净bp档位1/2/3/4最高4bp:到1减一档$150、到2再减一档、到3再减、净>=4清剩余全部(每对$300即净1减$150/净2清剩余;更大仓位逐档$150,净>=4不清等直接全清),每档须偏离回归dev<=1bp或净>=3bp绕过;最后一档按其下一净档清(未减过的$100旧对净>=1清);MU不变只减不加出场净6bp;其余阶梯进场3/4/5/6每档$300/ANTH8,13/总敞口$1500/年龄门400ms/被拒冷却5s/滑点开1.5平6bp不变。 v6.2 2026-12-22 22:37 MU混合方向reduce-only误判HALT修复+年龄门/被拒冷却: 平仓/减仓reduce-only按同标的全部对净额判定(净额不支持则不带reduce-only,数量仍限本对;不再误判io leg flat HALT);io bbo交易所时间戳年龄>400ms不发平仓/减仓单(close_age_gate_ms=400);同对被拒后5秒冷却不重试(close_reject_cooldown_s=5);滑点界保持6bp不变(用户否定放大/动态滑点);其余阶梯3/4/5/6每档$300/ANTH8,13/MU只减不加出场6/净1-5灵活/总敞口$1500不变。 v6.1 2026-12-22 22:19用户定进场改3/4/5/6bp阶梯每档$300/腿: NVDA/SNDK阈值3/4/5/6(进场锁定/偏离门同步3bp),ANTH保持8/13每档$300最多2档,总敞口$1500/腿不变(5档满,max_pairs=5),减仓按比例$50->$150,保证金预检15->45(300/8=37.5/档);MU只减不加不变,出场灵活净>=1bp即可减/清(NVDA/SNDK/ANTH最后一档净1bp,减仓净>=1bp,上限5不卡;MU保持6bp只减不加),偏离>=16停加/真实锁定<-2/日亏$5累计$10/io先行/bbo顶档(顶档量门随notional升$300)/黑窗除息对账不变。 v6.0 2026-12-22 22:11用户定caidaobaba阶梯模式: NVDA/SNDK/ANTH新开,MU只减不加原出场6bp平完移除;1档偏离/锁定>=4bp(NVDA/SNDK)开$100/腿,NVDA每走阔3bp加档7/10/13,SNDK每5bp加档9/14/19,ANTH偏离>=8bp每5bp加档13;同标的最多4档(ANTH2档),总敞口上限$1500/腿替代8对上限;回归每3bp(ANTH5bp)且净>=0减$50,最后一档出场NVDA净4/MU6/SNDK6/ANTH6;偏离>=16bp停加告警,真实锁定<-2退出,日亏$5累计$10停;io:ANTH对Lighter ANT等价值比值对冲ratio_scale=17.615(2026-12-22实测中枢),数量等价值换算,比值滚动4h均线中枢;保证金预检25->15(15档x$100/8x=$187.5/边);io先行/bbo顶档/黑窗/除息/对账HALT不变。 v5.1 2026-12-22 21:52 用户定NVDA出场6->4bp,MU/SNDK保持6bp: symbols.NVDA.exit_target_net_bps=4.0,MU/SNDK=6.0,全局exit_target_net_bps=6.0为兜底;其余进场4bp/滑点开1.5平6bp/1分钟均值门关/$100腿上限8对不变。 v5.0 2026-12-22 17:58 用户定关掉进场1分钟均值门试试(SNDK尖峰型信号被挡死0单): one_min_confirm_ratio=0.0禁用1分钟均值确认;进场锁定/偏离4bp、出场6bp、滑点开1.5/平6bp、NVDA+MU+SNDK $100/腿上限8对/io先行/bbo报价不变。 v4.9 2026-12-22 17:30 用户定出场目标4->6bp+平仓滑点8->6bp(8bp滑点能成交但滑点吃约5bp超4bp目标利润,回测6bp单均+3.08bp量-23%): exit_target_net_bps=6.0, dual_taker_close_slippage_bps=6.0;进场4bp/开仓滑点1.5bp/NVDA+MU+SNDK $100/腿上限8对/io先行/bbo报价不变。 v4.8 2026-12-22 17:13 用户定平仓滑点4->8bp(bbo后试平仍全拒): dual_taker_close_slippage_bps=8.0,开仓滑点1.5bp不变;其余4/4 NVDA+MU+SNDK 100USD/腿上限8对/io先行/bbo报价不变。 v4.7 2026-12-22 00:42 用户两边补资金后定总上限6->8对: max_pairs=8, max_pairs_per_symbol=8(无同标的上限); 实查HL可用约$126.3/Lighter可用约$126.9(现6对在仓),8对8x保证金约$100/边,开第7/8对预检$25余量充足;其余不变。 v4.6 2026-12-22 00:09 用户定不用设置同标的上限: max_pairs_per_symbol 4->6(等于总上限6);其余不变。 v4.5 2026-12-22 00:04 用户定总上限4->6对,保证金不够调高杠杆: leverage 5->8(两边NVDA/MU/SNDK统一全仓8x;实查Lighter权益约$89.5/HL USDC约$113.4,6对$600/边8x保证金$75/边,开第6对前Lighter可用约$27>预检$25,7x约$18不够,故8x为最低整数档), max_pairs=6, max_pairs_per_symbol保持4;其余4/4 NVDA+MU+SNDK $100/腿/io先行/WS推送对冲/滑点开1.5平4bp/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.4 2026-12-21 23:47 用户定SNDK加入实盘: SNDK trade_enabled=true, 参数同NVDA/MU 4/4(锁定/偏离>=4,1分钟均值确认100%,出场净4), $100/腿, 总上限4对/同标的4对不变; io SNDK asset200002全仓5x(onlyIsolated=false,growth enabled), Lighter market11649 active; SNDK无分红无除息窗(2026-12-21核); 其余io先行/WS推送对冲/滑点开1.5平4bp/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.3 2026-12-21 22:59 用户定平仓滑点3->4bp试试: dual_taker_close_slippage_bps=4.0,开仓滑点1.5bp不变;其余4/4 NVDA+MU $100/腿上限4对/io先行/WS推送对冲/黑窗前后各10分钟/振幅跳变保护关/其他风控不变。 v4.2 2026-12-21 22:52 用户定关保护门: basis_range_5m_max_bps=null关5分钟振幅门, basis_jump_halt_bps=null关单标的基差跳变暂停(集体跳变随之无触发);保留黑窗前后各10分钟/盘口stale/真实锁定<-2/日亏$5累计$10/除息/对账裸仓等其他风控;其余4/4 NVDA+MU $100/腿上限4对/io先行/WS推送对冲/滑点开1.5平3bp不变。 v4.1 2026-12-21 22:38 用户定WS成交推送对冲: io IOC成交推送(userFills)一到即按累计成交增量发Lighter IOC对冲开/平,不等io REST响应(~1s);tid去重+累计目标防重复,部分成交增量对冲,主流程只补未发量,落空中止不发Lighter不变;黑窗开盘/收盘前后各10分钟(v4.0)一并生效;其余4/4 NVDA+MU $100/腿上限4对/io先行/滑点开1.5平3bp/保护冷却3分钟不变。 v4.0 2026-12-21 22:35 用户定黑窗改回开盘/收盘前后各10分钟: market_open_no_open_after_min 20->10,其余三项本就10;只禁新开仓,已有持仓出场照常;其余参数不变。 v3.9 2026-12-21 19:26 用户定改推送触发评估: WS盘口推送触发tick_live(原1s轮询),节流0.2s,在途单飞锁+事件合并防重复评估,1s心跳兜底stale/对账,series/跳变统计保持1s口径;其余4/4 NVDA+MU $100/腿上限4对/io先行/滑点/保护不变。 v3.8 2026-12-21 19:04 用户定保护暂停改3分钟: market_halt_cooldown_s 300->180(单标的基差跳变/集体跳变/全局行情暂停共用);其余参数不变。 v3.7 2026-12-21 12:24 用户定A+D+平仓滑点3bp: 平仓io腿先行IOC,落空中止不发Lighter(两腿仍对冲回position),io成交后Lighter按平衡量新鲜盘口定价;开仓同改io先行,0成交中止不发Lighter,成交后按io成交量对冲;补单读最新盘口+journal io_resp;滑点拆分开仓1.5bp/平仓3bp;其余4/4 NVDA+MU $100/腿上限4对不变。 v3.6 2026-12-20 18:19 用户定仓位上限改4对: max_pairs=4且max_pairs_per_symbol=4(同标的最多4对), $100/腿, NVDA+MU双taker 4/4及其余保护不变; 改前实查MU 2对在仓(io多0.25/Lighter空0.25对齐), HL可用$62.18/Lighter可用$62.09, 够再开2对(每对预检各$25)。 v3.5 2026-12-19 21:57 用户定仓位上限改3对: max_pairs=3且max_pairs_per_symbol=3(NVDA同标的最多3对), $100/腿, NVDA+MU双taker 4/4及其余保护不变; 保证金预检每对需io_cross/Lighter各$25, 改前实查HL可用$65.25/Lighter可用$58.46(已有NVDA 2对在仓)够开第三对。 v3.4 2026-12-19 21:07 用户批准加MU双taker实盘: MU trade_enabled=true, 参数同NVDA 4/4(锁定/偏离>=4,1分钟均值确认100%), 00/腿, 全局上限2对, 双taker开平; MU两边5x全仓已核, 除息窗2026-12-28~12-29保留; SNDK仍停交易只采样。 v3.3 2026-12-19 18:49 用户批准借鉴entropy-arb延迟设计: Lighter成交确认改account_orders WS推送(下单前登记client_order_index,终态唤醒)+去掉固定sleep0.5s,超时1s回落REST查同一订单号(总超时10s),订单号去重不重复下单;策略参数不变4/4 NVDA only上限2。 v3.2 2026-12-19 17:58 用户批准改成4/4: NVDA锁定/偏离>=4(1分钟均值确认100%同步4),出场净4不变;NVDA only/仓位上限2/$100腿/无走阔止损超时/真实锁定<-2/日亏累计停机不变。 v3.1 2026-12-19 15:07 用户批准关掉4h超时强平(max_hold_s=null),仓位上限调2: max_pairs=2且max_pairs_per_symbol=2(NVDA同标的最多2对,同标的至多1个挂单maker/closing时不开新仓);5/4 $100/腿 真实锁定<-2退出/日亏累计停机/盈利出场不变。 v3.0 2026-12-19 15:02 用户批准关掉走阔强平(原6bp)与单对$2止损: 两项设null禁用; 保留真实锁定<-2bp立即taker退出、日亏$5/累计$10停机、盈利出场、4h超时、除息等其他保护。 v2.9 2026-12-19 14:19 用户批准先只改出场+只留NVDA: 平仓maker每5s改价跟随io盘口(贴touch不穿价),最长20s未成交转taker;强平/止损/真实锁定<-2立即taker不变。MU/SNDK trade_enabled=false停交易只采样(盘口/对账/保护门保留);5/4 max_pairs2 $100/腿不变。 v2.8 2026-12-19 01:14 用户定改成5/4: NVDA/MU/SNDK锁定>=5/偏离>=5(1分钟均值确认100%同步5), 出场目标净4bp不变, max_pairs=2不变, 其余参数/保护门不变。 v2.7 2026-12-19 01:11 用户定改成同时最多2对: max_pairs 1->2, 同标的最多1对保持, 4/4参数与100/腿不变。 v2.6 2026-12-18 23:47 用户定改回4/4: NVDA/MU/SNDK锁定>=4/偏离>=4(1分钟均值确认100%同步4), 出场目标净4bp不变, 其余参数/保护门不变, max_pairs=1, $100/腿。 v2.5 2026-12-18 23:46 用户定进场抬到5bp: NVDA/MU/SNDK锁定>=5/偏离>=5(1分钟均值确认100%同步5), 出场目标净保持4bp, 其余参数/保护门不变, max_pairs=1, 00/腿。 v2.4 2026-12-18 22:52 用户定参数一档档加: 进场先4bp档(NVDA/MU/SNDK统一锁定4/偏离4), 出场目标净4bp; 覆盖此前8/6设想; 无每小时上限/平仓冷却; maker floor3bp, 1分钟均值确认100%, TTL NVDA20s/MU/SNDK30s, 平仓maker最长60s。pause_new_opens=true保持暂停等确认。 v2.3修正 2026-12-18 22:50 用户纠正: 不要每小时开仓上限/平仓冷却硬限制, 已撤; 只拉高门槛与出场质量降单量: NVDA锁定8/偏离6, MU/SNDK锁定9/偏离6, maker floor6bp, 1分钟均值确认须达100%门槛, maker TTL NVDA20s/MU/SNDK30s, 出场目标净5->8bp, 平仓maker最长120->60s转taker。pause_new_opens=true保持暂停。 v2.3 2026-12-18 22:50 用户要求降低开仓频率: NVDA进场锁定5->8bp/偏离4->6bp, MU/SNDK 6->9bp/偏离4->6bp, maker挂单floor 3->5bp, 平仓后冷却600s不开新仓, 每小时最多开仓2次(计maker挂单)。pause_new_opens=true保持暂停等用户确认。 v2.2 2026-12-18 22:36: 只做大成交量标的 NVDA(io日量38.7M)/MU(19.3M)/SNDK(12.7M) 全仓5x; AMD(0.72M)/GOOGL(0.22M)/META(0.37M,首单-22.6bp)停交易保留采样; AAPL日量仅0.79M不加。集体跳变(60s内>=2标的跳变)全停开5min; 成交后真实锁定<-2bp立即taker退出; 美股开盘9:30ET前后10min+收盘16:00ET前后各10min禁止新开并撤开仓挂单(美东时区自动夏令时,出场照常)。v2.1门槛/exit5bp/close120s/max_pairs1保留。仓位$100/腿日亏$5累计$10单对止损$2不变。MU/SNDK无采样预载,重启后约30min预热才开单。",
- "cumulative_loss_halt_usd": 10.0,
- "daily_loss_halt_usd": 5.0,
- "dividend_calendar_note": "2026-12-21 v4.4: MU已宣布$0.15/股除息2026-12-28,窗口已填;NVDA下一期约2027-03未宣布;SNDK不派息、无已宣布除息日(2026-12-21核),无除息窗,每月复核。窗口开始前1h起平仓、窗口内不开新仓。",
- "dividend_calendar_updated": "2026-12-21",
- "dividend_windows": [
-  {
-   "symbol": "MU",
-   "start": "2026-12-28T00:00:00+08:00",
-   "end": "2026-12-29T23:30:00+08:00"
-  }
- ],
- "dry_run": false,
- "dual_taker_close_slippage_bps": 6.0,
- "dual_taker_enabled": true,
- "dual_taker_min_marginal_edge_bps": 0.9,
- "dual_taker_open_slippage_bps": 1.5,
- "enabled": true,
- "entry_locked_min_bps": 2.0,
- "exit_deviation_max_bps": 1.0,
- "exit_target_net_bps": 6.0,
- "expected_meta": {
-  "AMD": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 23,
-   "lighter_market_id": 138,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
+  "_template_note": "Sanitized template 2026-12-30: replace REPLACE_ME placeholders locally; never commit real keys/tokens/addresses.",
+  "account": {
+    "hl_api_key_file": "REPLACE_ME",
+    "hl_dex": "io",
+    "hl_main_address": "REPLACE_ME",
+    "lighter_account_index": 0,
+    "lighter_api_key_index": 0,
+    "lighter_key_file": "REPLACE_ME"
   },
-  "GOOGL": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 18,
-   "lighter_market_id": 116,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
+  "bad_entry_cooldown_s": 0.0,
+  "bad_entry_exit_bps": -2.0,
+  "bad_entry_forced_exit_enabled": false,
+  "basis_deviation_min_bps": 3.0,
+  "basis_jump_confirm_s": 2.0,
+  "basis_jump_confirm_samples": 2,
+  "basis_jump_halt_bps": null,
+  "basis_mean_window_s": 14400,
+  "basis_range_5m_max_bps": null,
+  "basis_warmup_min_span_s": 1800,
+  "basis_widen_stop_bps": null,
+  "book_stale_halt_s": 3.0,
+  "book_stale_no_open_s": 0.5,
+  "close_age_gate_ms": 1000,
+  "close_maker_max_s": 20,
+  "close_maker_reprice_interval_s": 5,
+  "close_reject_cooldown_s": 5.0,
+  "collective_jump_min_symbols": 2,
+  "collective_jump_window_s": 60,
+  "comment": "",
+  "concurrent_premium": {
+    "bound_base_bps": 1.5,
+    "bound_cap_bps": 1.5,
+    "comment": "",
+    "concentration_extra_bps": 1.0,
+    "enabled": true,
+    "inventory_k_bps": 5.0,
+    "io_bound_base_bps": 1.5,
+    "io_bound_cap_bps": 1.5,
+    "max_exposure_usd": 1500.0,
+    "max_order_usd": 400.0,
+    "min_marginal_excess_bps": 2.0,
+    "min_order_usd": 50.0,
+    "per_symbol": {
+      "NVDA": {
+        "band_bps": 2.5,
+        "midline_bps": -6.5
+      },
+      "SNDK": {
+        "band_bps": 3.0,
+        "midline_bps": -2.0
+      }
+    },
+    "usd_min": 400.0,
+    "usd_span_bps": 3.0
   },
-  "META": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 20,
-   "lighter_market_id": 117,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
-  },
-  "NVDA": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 14,
-   "lighter_market_id": 110,
-   "lighter_price_decimals": 3,
-   "lighter_size_decimals": 3
-  },
-  "comment": "启动时现场解析并与此校验，不一致直接停机报错，防止 asset index/market id 漂移下错单。",
-  "MU": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 19,
-   "lighter_market_id": 164,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
-  },
-  "SNDK": {
-   "hl_sz_decimals": 4,
-   "hl_universe_index": 2,
-   "lighter_market_id": 11649,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
-  },
-  "ANTH": {
-   "hl_sz_decimals": 3,
-   "hl_universe_index": 1,
-   "lighter_market_id": 10902,
-   "lighter_price_decimals": 2,
-   "lighter_size_decimals": 4
-  }
- },
- "funding_per_side_usd": 100,
- "hedge_ladder_bps": [
-  0,
-  2,
-  5,
-  10
- ],
- "io_maker_fee_bps": 0.3,
- "io_taker_fee_bps": 0.9,
- "isolated_margin_target_usd": 30,
- "ladder": {
+  "cumulative_loss_halt_usd": 1.5,
+  "daily_loss_halt_usd": 1.5,
+  "deviation_ema_tau_s": null,
+  "dividend_calendar_note": "2026-12-25 v6.39: ANTH已移除(持仓0,不再订阅/采样/除息窗);NVDA下一期约2027-03未宣布;SNDK不派息、无已宣布除息日(2026-12-21核),无除息窗,每月复核。窗口开始前1h起平仓、窗口内不开新仓。",
+  "dividend_calendar_updated": "2026-12-21",
+  "dividend_windows": [],
+  "dry_run": false,
+  "dual_taker_close_slippage_bps": 1.5,
+  "dual_taker_enabled": true,
+  "dual_taker_min_marginal_edge_bps": 3.5,
+  "dual_taker_open_slippage_bps": 1.5,
+  "dual_taker_parallel": false,
+  "dual_taker_parallel_fix_max": 5,
+  "dual_taker_parallel_fix_slip_cap_bps": 20.0,
   "enabled": true,
-  "max_exposure_usd": 1500.0,
-  "thresholds_bps": {
-   "NVDA": [
-    3,
-    4,
+  "entry_locked_min_bps": 2.0,
+  "exit_deviation_max_bps": 1.0,
+  "exit_target_net_bps": 6.0,
+  "expected_meta": {
+    "AMD": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 23,
+      "lighter_market_id": 138,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "GOOGL": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 18,
+      "lighter_market_id": 116,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "META": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 20,
+      "lighter_market_id": 117,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "NVDA": {
+      "hl_sz_decimals": 3,
+      "hl_universe_index": 14,
+      "lighter_market_id": 110,
+      "lighter_price_decimals": 3,
+      "lighter_size_decimals": 3
+    },
+    "SNDK": {
+      "hl_sz_decimals": 4,
+      "hl_universe_index": 2,
+      "lighter_market_id": 11649,
+      "lighter_price_decimals": 2,
+      "lighter_size_decimals": 4
+    },
+    "comment": ""
+  },
+  "first_entry_gate": {
+    "blocked_log_interval_s": 30.0,
+    "enabled": false,
+    "offset_min_samples": 5,
+    "offset_window": 20,
+    "plan_margin_min_bps": 3.5
+  },
+  "funding_per_side_usd": 100,
+  "hedge_ladder_bps": [
+    0,
+    2,
     5,
-    6
-   ],
-   "MU": [
-    3,
-    4,
-    5,
-    6
-   ],
-   "SNDK": [
-    3,
-    4,
-    5,
-    6
-   ],
-   "ANTH": [
-    3,
-    4,
-    5,
-    6
-   ]
+    10
+  ],
+  "io_maker_fee_bps": 0.3,
+  "io_taker_fee_bps": 0.9,
+  "isolated_margin_target_usd": 30,
+  "ladder": {
+    "enabled": true,
+    "max_exposure_usd": 1500.0,
+    "max_tiers_per_symbol": {
+      "NVDA": 4,
+      "SNDK": 4
+    },
+    "reduce_min_net_bps": 1.0,
+    "reduce_net_tiers_bps": [
+      1.0,
+      2.0,
+      3.0
+    ],
+    "reduce_usd": 150.0,
+    "stop_add_deviation_bps": 16.0,
+    "thresholds_bps": {
+      "NVDA": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "SNDK": [
+        3,
+        4,
+        5,
+        6
+      ]
+    }
   },
-  "max_tiers_per_symbol": {
-   "NVDA": 4,
-   "MU": 4,
-   "SNDK": 4,
-   "ANTH": 4
+  "leverage": 10,
+  "lighter_order_confirm_timeout_s": 10.0,
+  "lighter_order_ws_timeout_s": 1.0,
+  "lighter_taker_fee_bps": 0.0,
+  "maker_adverse_cancel_bps": 0.5,
+  "maker_entry_floor_bps": 3.0,
+  "margin_note": "最高同时8对(无同标的上限)。$100/腿8x名义保证金$12.5/对,8对全仓保证金$100/边;预检每对需io_cross/Lighter各$25可用余额,不足跳过该对不开、不HALT。2026-12-22实查Lighter权益约$89.5/HL USDC总约$113.4,8x为能过$25预检开满6对的最低整数杠杆(7x开第6对前Lighter可用约$18<25)。日亏$5/累计$10停机不变。",
+  "margin_precheck_usd": {
+    "io_cross": 36,
+    "io_isolated": 90,
+    "lighter": 36
   },
-  "reduce_usd": 150.0,
-  "stop_add_deviation_bps": 16.0,
-  "reduce_min_net_bps": 1.0,
-  "reduce_net_tiers_bps": [
-   1.0,
-   2.0,
-   3.0
-  ]
- },
- "leverage": 8,
- "lighter_order_confirm_timeout_s": 10.0,
- "lighter_order_ws_timeout_s": 1.0,
- "lighter_taker_fee_bps": 0.0,
- "maker_adverse_cancel_bps": 0.5,
- "maker_entry_floor_bps": 3.0,
- "margin_note": "最高同时8对(无同标的上限)。$100/腿8x名义保证金$12.5/对,8对全仓保证金$100/边;预检每对需io_cross/Lighter各$25可用余额,不足跳过该对不开、不HALT。2026-12-22实查Lighter权益约$89.5/HL USDC总约$113.4,8x为能过$25预检开满6对的最低整数杠杆(7x开第6对前Lighter可用约$18<25)。日亏$5/累计$10停机不变。",
- "margin_precheck_usd": {
-  "io_isolated": 90,
-  "io_cross": 45,
-  "lighter": 45
- },
- "market_close_no_open_after_min": 10,
- "market_close_no_open_before_min": 10,
- "market_halt_cooldown_s": 180,
- "market_halt_max_per_window": 3,
- "market_halt_window_s": 3600,
- "market_open_no_open_after_min": 10,
- "market_open_no_open_before_min": 10,
- "max_adverse_funding_bps_per_hour": 2.0,
- "max_hold_s": null,
- "max_pairs": 5,
- "max_pairs_per_symbol": 4,
- "max_reprices": 2,
- "naked_halt_s": 30,
- "naked_warn_s": 5,
- "notional_usd": 300.0,
- "nvda_warmup_min_span_s": 3600,
- "one_min_confirm_ratio": 0.0,
- "one_min_confirm_s": 60,
- "partial_hedge_min_usd": 10.0,
- "pause_new_opens": false,
- "push_eval_min_interval_s": 0.2,
- "recheck_interval_s": 1,
- "stop_loss_usd_per_pair": null,
- "symbols": {
-  "NVDA": {
-   "io_isolated": false,
-   "ttl_s": 20,
-   "entry_locked_min_bps": 3.0,
-   "basis_deviation_min_bps": 3.0,
-   "trade_enabled": true,
-   "exit_target_net_bps": 1.0
+  "market_close_no_open_after_min": 3,
+  "market_close_no_open_before_min": 3,
+  "market_halt_cooldown_s": 180,
+  "market_open_no_open_after_min": 3,
+  "market_open_no_open_before_min": 3,
+  "max_adverse_funding_bps_per_hour": 2.0,
+  "max_hold_s": null,
+  "max_pairs": 5,
+  "max_pairs_per_symbol": 4,
+  "max_reprices": 2,
+  "naked_halt_s": 30,
+  "naked_warn_s": 5,
+  "notional_usd": 300.0,
+  "nvda_warmup_min_span_s": 3600,
+  "one_min_confirm_ratio": 0.0,
+  "one_min_confirm_s": 60,
+  "partial_hedge_min_usd": 10.0,
+  "pause_new_opens": false,
+  "push_eval_min_interval_s": 0.2,
+  "recheck_interval_s": 1,
+  "shadow_signal": {
+    "comment": "",
+    "enabled": true,
+    "path": "shadow_signal.jsonl"
   },
-  "MU": {
-   "io_isolated": false,
-   "ttl_s": 30,
-   "entry_locked_min_bps": 4.0,
-   "basis_deviation_min_bps": 4.0,
-   "trade_enabled": false,
-   "exit_target_net_bps": 6.0
+  "sliding_slippage": {
+    "close_cap_bps": 3.0,
+    "close_floor_bps": 1.5,
+    "close_forced_bps": 1.5,
+    "open_fixed_bps": 1.5
   },
-  "SNDK": {
-   "io_isolated": false,
-   "ttl_s": 30,
-   "entry_locked_min_bps": 3.0,
-   "basis_deviation_min_bps": 3.0,
-   "trade_enabled": true,
-   "exit_target_net_bps": 1.0
+  "spike_breaker": {
+    "dev_abs_max_bps": 20.0,
+    "enabled": true,
+    "jump_bps": 12.0,
+    "jump_window_s": 1.0,
+    "pause_s": 5.0
   },
-  "ANTH": {
-   "io_isolated": false,
-   "ttl_s": 30,
-   "entry_locked_min_bps": 3.0,
-   "basis_deviation_min_bps": 3.0,
-   "trade_enabled": true,
-   "exit_target_net_bps": 1.0,
-   "lighter_symbol": "ANT",
-   "ratio_scale": 17.615
+  "stop_loss_usd_per_pair": null,
+  "symbols": {
+    "NVDA": {
+      "basis_deviation_min_bps": 4.0,
+      "entry_locked_min_bps": 3.0,
+      "exit_target_net_bps": 1.0,
+      "io_isolated": false,
+      "raw_deviation_min_bps": 4.0,
+      "trade_enabled": true,
+      "ttl_s": 20
+    },
+    "SNDK": {
+      "basis_deviation_min_bps": 5.0,
+      "entry_locked_min_bps": 3.0,
+      "exit_target_net_bps": 1.0,
+      "io_isolated": false,
+      "raw_deviation_min_bps": 5.0,
+      "trade_enabled": true,
+      "ttl_s": 30
+    }
+  },
+  "target_formula": {
+    "concentration_extra_bps": 1.0,
+    "dev_max_bps": 9.0,
+    "dev_min_bps": 4.0,
+    "enabled": true,
+    "exit_net_full_bps": 4.0,
+    "exit_net_start_bps": 2.0,
+    "max_exposure_usd": 1500.0,
+    "max_order_usd": 400.0,
+    "min_order_usd": 50.0,
+    "open_cooldown_s": 30.0,
+    "per_symbol": {
+      "NVDA": {
+        "dev_max_bps": 7.0,
+        "dev_min_bps": 4.0,
+        "exit_dev_floor_bps": 2.0,
+        "exit_dev_full_bps": 4.0,
+        "usd_max": 1500.0,
+        "usd_min": 400.0
+      },
+      "SNDK": {
+        "dev_max_bps": 8.0,
+        "dev_min_bps": 5.0,
+        "exit_dev_floor_bps": 3.0,
+        "exit_dev_full_bps": 5.0,
+        "usd_max": 1500.0,
+        "usd_min": 400.0
+      }
+    },
+    "per_symbol_max_exposure_usd": 1500.0,
+    "usd_max": 1500.0,
+    "usd_min": 400.0
+  },
+  "target_position": {
+    "add_cooldown_s": 30.0,
+    "enabled": true,
+    "exit_min_net_bps": 0.0,
+    "exit_net_full_bps": 3.0,
+    "exit_net_start_bps": 0.0,
+    "max_order_usd": 400.0,
+    "opposite_deviation_clear_net_bps": 0.0,
+    "per_symbol": {
+      "SNDK": {
+        "exit_min_net_bps": 1.0,
+        "exit_net_full_bps": 3.0,
+        "exit_net_start_bps": 1.0,
+        "opposite_deviation_clear_net_bps": 1.0
+      }
+    },
+    "rebalance_min_usd": 50.0,
+    "reduce_cooldown_s": 5.0
   }
- }
 }
